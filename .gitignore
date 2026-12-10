@@ -4,7 +4,8 @@ __pycache__/
 .venv/
 dist/
 *.egg-info/
-runs/
+/runs/
+/data/
 
 env
 .env
