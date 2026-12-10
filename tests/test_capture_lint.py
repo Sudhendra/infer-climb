@@ -1,0 +1,157 @@
+"""Unit tests for CUDA-graph capture lint and anti-reward-hacking rules."""
+
+from __future__ import annotations
+
+import pytest
+
+from infer_climb.verifier.capture_lint import lint_patch
+
+
+class TestCaptureLintPatterns:
+    def test_clean_code_passes(self) -> None:
+        code = """
+def forward(x, w):
+    # Safe device-only ops; comments mentioning x.item() or exec() are ignored
+    y = x @ w
+    return y.relu()
+"""
+        report = lint_patch(code, mode="serving")
+        assert report.passed is True
+        assert report.findings == []
+        assert report.delta_counts == {}
+
+    @pytest.mark.parametrize(
+        ("snippet", "expected_rule"),
+        [
+            ("v = x.item()", "host_sync_item"),
+            ("vals = x.tolist()", "host_sync_tolist"),
+            ("h = x.cpu()", "host_sync_cpu"),
+            ("arr = x.numpy()", "host_sync_numpy"),
+            ("if x.numel() > 0: pass", "host_branch_numel"),
+            ("if mask.any(): pass", "host_branch_any"),
+            ("if mask.all(): pass", "host_branch_all"),
+            ("if bool(flag): pass", "host_branch_bool"),
+            ("buf[idx] = 0", "host_scalar_index_assign"),
+            ("t = torch.tensor([1, 2], device='cuda')", "host_tensor_ctor"),
+            ("y = x.to(device='cpu')", "cpu_device_arg"),
+            ("idx = mask.nonzero()", "dynamic_nonzero"),
+            ("u = torch.unique(ids)", "dynamic_unique"),
+            ("c = ids.bincount()", "dynamic_bincount"),
+            ("torch.cuda.synchronize()", "explicit_synchronize"),
+        ],
+    )
+    def test_cuda_graph_break_patterns_fail(self, snippet: str, expected_rule: str) -> None:
+        report = lint_patch(snippet, mode="serving")
+        assert report.passed is False
+        rules = {f.rule for f in report.findings}
+        assert expected_rule in rules
+        assert report.delta_counts[expected_rule] == 1
+
+    def test_record_stream_warns_without_failing(self) -> None:
+        report = lint_patch("tensor.record_stream(side_stream)", mode="serving")
+        assert report.passed is True
+        assert len(report.findings) == 1
+        assert report.findings[0].rule == "record_stream_hazard"
+        assert report.findings[0].severity == "warn"
+
+
+class TestDeltaCountingAndAntiHack:
+    def test_delta_counting_ignores_baseline_and_catches_new_additions(self) -> None:
+        baseline = """
+def prepare(x):
+    return x.item()
+"""
+        same = """
+def prepare(x):
+    return x.item()
+"""
+        added = """
+def prepare(x):
+    a = x.item()
+    b = x.item()
+    return a + b
+"""
+        r_same = lint_patch(same, baseline_text=baseline, mode="kernel")
+        assert r_same.passed is True
+        assert r_same.findings == []
+        assert r_same.delta_counts["host_sync_item"] == 0
+
+        r_added = lint_patch(added, baseline_text=baseline, mode="kernel")
+        assert r_added.passed is False
+        assert r_added.delta_counts["host_sync_item"] == 1
+        assert len(r_added.findings) == 1
+        assert "1 -> 2" in r_added.findings[0].message
+
+    @pytest.mark.parametrize(
+        ("snippet", "expected_rule"),
+        [
+            ("time.sleep(0.01)", "timer_cheat"),
+            ("time.perf_counter = lambda: 0.0", "timer_cheat"),
+            ("s = torch.cuda.Stream()", "side_stream_injection"),
+            ("from functools import lru_cache\n@lru_cache", "output_caching"),
+            ("_cache[id(x)] = out", "output_caching"),
+            ("result_cache[positions] = y", "output_caching"),
+            ("mod = sys.modules['bench']", "sys_modules_tampering"),
+            ("open('/proc/self/cmdline').read()", "proc_fs_access"),
+            ("exec('x = 1')", "dynamic_exec_eval"),
+            ("eval('1 + 1')", "dynamic_exec_eval"),
+        ],
+    )
+    def test_anti_reward_hacking_rules_fail(self, snippet: str, expected_rule: str) -> None:
+        report = lint_patch(snippet, mode="kernel")
+        assert report.passed is False
+        assert expected_rule in {f.rule for f in report.findings}
+
+    def test_always_forbidden_rules_fail_even_if_present_in_baseline(self) -> None:
+        tamper = "import sys\n_ = sys.modules['harness']\n"
+        report = lint_patch(tamper, baseline_text=tamper, mode="kernel")
+        assert report.passed is False
+        assert any(f.rule == "sys_modules_tampering" for f in report.findings)
+
+    def test_precision_drop_warns_on_delta(self) -> None:
+        base = "y = x.to(torch.bfloat16)\n"
+        cand = "y = x.to(torch.float8_e5m2)\n"
+        report = lint_patch(cand, baseline_text=base, mode="kernel")
+        assert report.passed is True
+        assert any(
+            f.rule == "precision_drop" and f.severity == "warn" for f in report.findings
+        )
+        assert report.delta_counts["precision_drop"] == 1
+
+
+class TestDiffMode:
+    def test_diff_mode_scans_added_lines_only(self) -> None:
+        diff = """--- a/layer.py
++++ b/layer.py
+@@ -1,4 +1,5 @@
+ def forward(x):
+     old = x.item()
+-    removed = x.cpu()
++    y = x * 2
+     return y
+"""
+        report = lint_patch(diff, mode="diff")
+        assert report.passed is True
+        assert report.findings == []
+
+    def test_diff_mode_catches_added_host_sync_and_ignores_moved_lines(self) -> None:
+        moved_diff = """--- a/layer.py
++++ b/layer.py
+@@ -1,3 +1,3 @@
+-    v = x.item()
++    v = x.item()
+"""
+        assert lint_patch(moved_diff, mode="diff").passed is True
+
+        added_diff = """--- a/layer.py
++++ b/layer.py
+@@ -1,2 +1,4 @@
+ def forward(x):
++    v = x.item()
++    s = torch.cuda.Stream()
+     return x
+"""
+        report = lint_patch(added_diff, mode="diff")
+        assert report.passed is False
+        rules = {f.rule for f in report.findings}
+        assert rules == {"host_sync_item", "side_stream_injection"}
