@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -64,16 +65,18 @@ class TurnRecord(BaseModel):
 
 
 class TrajectoryLogger:
-    """Append-only JSONL writer for :class:`TurnRecord`."""
+    """Thread-safe append-only JSONL writer for :class:`TurnRecord`."""
 
     def __init__(self, output_path: Path) -> None:
         self.output_path = Path(output_path)
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
 
     def log(self, record: TurnRecord) -> None:
         line = json.dumps(to_jsonable(record), ensure_ascii=False, allow_nan=False)
-        with self.output_path.open("a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        with self._lock:
+            with self.output_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
 
     def read(self) -> list[TurnRecord]:
         return read_trajectory(self.output_path)

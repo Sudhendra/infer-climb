@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
@@ -383,6 +385,8 @@ def run(
         False, "--calibrate-aa", help="Measure each task's A/A band on the target GPU before hill-climbing."
     ),
     aa_reps: int = typer.Option(3, min=1, help="A/A harness runs per task for --calibrate-aa."),
+    workers: int = typer.Option(1, min=1, help="Concurrent tasks (e.g. 8 with --executor modal --deployed)."),
+    resume: bool = typer.Option(False, "--resume", help="Skip tasks already having >= max_turns rows in --out."),
 ) -> None:
     """Run multi-turn hill-climbing episodes and append trajectories to --out."""
     _check_arm(arm)
@@ -392,6 +396,24 @@ def run(
     ex = _make_executor(executor, gpu, harness_timeout, use_deployed=deployed) if suite == "kernel_bench" else None
     adapter = _make_adapter(suite, data, ex, _hardware_label(executor, gpu))
     tasks = _select_tasks(adapter, task_id, limit)
+    if resume and out.exists():
+        done_counts: Counter[str] = Counter()
+        for ln in out.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                try:
+                    done_counts[json.loads(ln)["task_id"]] += 1
+                except Exception:
+                    pass
+        completed = {tid for tid, cnt in done_counts.items() if cnt >= max_turns}
+        # Clean partial task rows if interrupted mid-task
+        if any(0 < cnt < max_turns for cnt in done_counts.values()):
+            kept_lines = [
+                ln for ln in out.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and json.loads(ln).get("task_id") in completed
+            ]
+            out.write_text("".join(ln + "\n" for ln in kept_lines), encoding="utf-8")
+        tasks = [t for t in tasks if t.task_id not in completed]
+        typer.echo(f"resume: skipping {len(completed)} completed tasks, running {len(tasks)} remaining")
     llm = _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort)
     kb = LxeKnowledgeBase(local_repo=lxe_repo) if use_lxe_kb else None
     cfg = HillClimbConfig(
@@ -405,21 +427,39 @@ def run(
     )
     logger = TrajectoryLogger(out)
     kb_errors = 0
+
+    def _run_one(task: TaskSpec) -> tuple[TaskSpec, HillClimbConfig, dict[str, Any]]:
+        task_cfg = cfg
+        if calibrate_aa:
+            task_cfg = cfg.model_copy(update={"aa_band": _calibrate(adapter, task, aa_reps)})
+        res = run_hill_climb(task, adapter, llm, task_cfg, kb=kb, logger=logger)
+        return task, task_cfg, res
+
     with ExitStack() as stack:
         if ex is not None:
             stack.enter_context(ex)  # one executor session (e.g. one Modal app) for every task
-        for task in tasks:
-            task_cfg = cfg
-            if calibrate_aa:
-                task_cfg = cfg.model_copy(update={"aa_band": _calibrate(adapter, task, aa_reps)})
-            res = run_hill_climb(task, adapter, llm, task_cfg, kb=kb, logger=logger)
-            s = res["summary"]
-            kb_errors += s["kb_errors"]
-            typer.echo(
-                f"{task.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
-                f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
-                f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']} aa_band={task_cfg.aa_band:.4f}"
-            )
+        if workers <= 1 or len(tasks) <= 1:
+            for task in tasks:
+                t, task_cfg, res = _run_one(task)
+                s = res["summary"]
+                kb_errors += s["kb_errors"]
+                typer.echo(
+                    f"{t.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
+                    f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
+                    f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']} aa_band={task_cfg.aa_band:.4f}"
+                )
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_run_one, t) for t in tasks]
+                for fut in as_completed(futs):
+                    t, task_cfg, res = fut.result()
+                    s = res["summary"]
+                    kb_errors += s["kb_errors"]
+                    typer.echo(
+                        f"{t.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
+                        f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
+                        f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']} aa_band={task_cfg.aa_band:.4f}"
+                    )
     typer.echo(f"trajectories -> {out}")
     if kb_errors:
         typer.echo(f"FAIL: {kb_errors} turns had KB lookup errors; see kb_error in {out}.", err=True)
