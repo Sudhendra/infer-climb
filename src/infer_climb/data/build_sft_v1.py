@@ -278,8 +278,31 @@ def _annotate_one(
     return True
 
 
-def _load_star_records(star_paths: list[Path], max_reasoning_tokens: int = 4000) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
+COMPRESS_STAR_REASONING_PROMPT = """\
+You are compressing a verbose GPU-optimization reasoning trace for SFT distillation.
+Task: {task_id} (Turn {turn}, verified {speedup:.2f}x speedup on NVIDIA L4).
+Original hypothesis: {hypothesis}
+Original bound: {bound}
+
+Original verbose reasoning (excerpt):
+{verbose_reasoning}
+
+Rewrite this reasoning as a crisp, dense, step-by-step engineering thought trace (120-260 words max) that:
+1. Identifies the exact dominant bottleneck in the incumbent.
+2. Shows the roofline/traffic arithmetic bound.
+3. Explains why this exact kernel change achieves the speedup and preserves numerical exactness.
+Return ONLY the compressed plain-text reasoning (no JSON, no XML tags, no filler).
+"""
+
+
+def _load_star_records(
+    star_paths: list[Path],
+    *,
+    client: OpenAICompatClient | None = None,
+    compress_over_tokens: int = 2500,
+    workers: int = 12,
+) -> list[dict[str, Any]]:
+    raw_kept: list[dict[str, Any]] = []
     seen_code: set[str] = set()
     for path in star_paths:
         if not path.exists():
@@ -298,50 +321,95 @@ def _load_star_records(star_paths: list[Path], max_reasoning_tokens: int = 4000)
                 continue
             if turn > 1 and spd < 1.02 and not recov:
                 continue
-            if int(r.get("reasoning_tokens") or 0) > max_reasoning_tokens:
-                continue
             reply = str(r.get("assistant_content") or "").strip()
             parsed = parse_llm_response(reply, require_bound=False)
             if not parsed.has_candidate:
                 continue
-            # Cleanly strip any <kb_query> tag from distilled assistant output
             cand_key = hashlib.sha256((str(r["task_id"]) + ":" + (parsed.code or parsed.patch or "")).encode()).hexdigest()[:20]
             if cand_key in seen_code:
                 continue
             seen_code.add(cand_key)
-            hyp = parsed.hypothesis or "Optimize GPU kernel"
-            bnd = parsed.bound or f"Verified {spd:.2f}x speedup on NVIDIA L4."
-            if parsed.code is not None:
-                clean_reply = f"<hypothesis>{hyp}</hypothesis>\n<bound>{bnd}</bound>\n<code>\n{parsed.code.rstrip()}\n</code>"
-            else:
-                clean_reply = f"<hypothesis>{hyp}</hypothesis>\n<bound>{bnd}</bound>\n<patch>\n{(parsed.patch or '').rstrip()}\n</patch>"
-            out.append(
-                {
-                    "id": f"star_l4:{r['task_id']}:s{r.get('seed',1)}:t{turn}",
-                    "messages": [
-                        {"role": "system", "content": r["system_prompt_c_baked"]},
-                        {"role": "user", "content": r["user_prompt_c_baked"]},
-                        {
-                            "role": "assistant",
-                            "reasoning_content": str(r.get("reasoning_content") or "").strip(),
-                            "content": clean_reply,
-                        },
-                    ],
-                    "metadata": {
-                        "mix": "star_l4",
-                        "kind": "star_recovery" if recov else f"star_turn{turn}",
-                        "source": "modal_l4_star:glm-5p3-flash",
-                        "license": "on-policy-open-weight",
-                        "task_id": r["task_id"],
-                        "level": r.get("level"),
-                        "problem_id": r.get("problem_id"),
-                        "problem_name": r.get("problem_name") or r["task_id"],
-                        "hardware": "L4",
-                        "speedup": spd,
-                        "reasoning_tokens": r.get("reasoning_tokens"),
-                    },
-                }
+            raw_kept.append({"row": r, "parsed": parsed})
+
+    # Compress verbose >2500-token reasoning traces so we keep huge 2x-48x wins WITHOUT teaching runaway thinking
+    def _compress(item: dict[str, Any]) -> str:
+        r = item["row"]
+        parsed = item["parsed"]
+        reas = str(r.get("reasoning_content") or "").strip()
+        if client is None or int(r.get("reasoning_tokens") or 0) <= compress_over_tokens:
+            return reas
+        try:
+            prompt = COMPRESS_STAR_REASONING_PROMPT.format(
+                task_id=r["task_id"],
+                turn=r.get("turn", 1),
+                speedup=float(r.get("turn_speedup", 1.0)),
+                hypothesis=(parsed.hypothesis or "")[:400],
+                bound=(parsed.bound or "")[:400],
+                verbose_reasoning=reas[:6000],
             )
+            resp = client.chat(
+                [{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=1024,
+            )
+            cleaned = (resp.text or "").strip()
+            if 60 <= len(cleaned) <= 2600:
+                return cleaned
+        except Exception:
+            pass
+        return reas[:2400]
+
+    to_compress = [i for i, it in enumerate(raw_kept) if int(it["row"].get("reasoning_tokens") or 0) > compress_over_tokens]
+    compressed_map: dict[int, str] = {}
+    if client is not None and to_compress:
+        print(f"  Compressing {len(to_compress)} verbose STaR reasoning traces (>{compress_over_tokens} toks)...")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_compress, raw_kept[i]): i for i in to_compress}
+            for fut in as_completed(futs):
+                compressed_map[futs[fut]] = fut.result()
+
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(raw_kept):
+        r = item["row"]
+        parsed = item["parsed"]
+        turn = int(r.get("turn", 1))
+        spd = float(r.get("turn_speedup", 1.0))
+        recov = bool(r.get("recovered_from_error"))
+        reas = compressed_map.get(i, str(r.get("reasoning_content") or "").strip())
+        hyp = parsed.hypothesis or "Optimize GPU kernel"
+        bnd = parsed.bound or f"Verified {spd:.2f}x speedup on NVIDIA L4."
+        if parsed.code is not None:
+            clean_reply = f"<hypothesis>{hyp}</hypothesis>\n<bound>{bnd}</bound>\n<code>\n{parsed.code.rstrip()}\n</code>"
+        else:
+            clean_reply = f"<hypothesis>{hyp}</hypothesis>\n<bound>{bnd}</bound>\n<patch>\n{(parsed.patch or '').rstrip()}\n</patch>"
+        out.append(
+            {
+                "id": f"star_l4:{r['task_id']}:s{r.get('seed',1)}:t{turn}",
+                "messages": [
+                    {"role": "system", "content": r["system_prompt_c_baked"]},
+                    {"role": "user", "content": r["user_prompt_c_baked"]},
+                    {
+                        "role": "assistant",
+                        "reasoning_content": reas,
+                        "content": clean_reply,
+                    },
+                ],
+                "metadata": {
+                    "mix": "star_l4",
+                    "kind": "star_recovery" if recov else f"star_turn{turn}",
+                    "source": "modal_l4_star:glm-5p3-flash",
+                    "license": "on-policy-open-weight",
+                    "task_id": r["task_id"],
+                    "level": r.get("level"),
+                    "problem_id": r.get("problem_id"),
+                    "problem_name": r.get("problem_name") or r["task_id"],
+                    "hardware": "L4",
+                    "speedup": spd,
+                    "reasoning_tokens": r.get("reasoning_tokens"),
+                    "reasoning_compressed": i in compressed_map,
+                },
+            }
+        )
     return out
 
 
@@ -409,12 +477,23 @@ def main() -> None:
         print("Annotation-only mode complete.")
         return
 
-    # Step 2: Gather all sources
+    # Step 2: Gather all sources (compress verbose >2500-tok STaR reasoning traces into crisp <think>)
     print("[2/4] Gathering all SFT sources...")
     all_recs: list[dict[str, Any]] = []
     if args.annotated_cache.exists():
         all_recs.extend(json.loads(ln) for ln in args.annotated_cache.read_text().splitlines() if ln.strip())
-    star_recs = _load_star_records(args.star)
+    api_key_opt = os.environ.get("FIREWORKS_API_KEY")
+    compress_client = (
+        OpenAICompatClient(
+            FIREWORKS_BASE_URL,
+            api_key=api_key_opt,
+            model=args.model,
+            extra_body={"reasoning_effort": "low"},
+        )
+        if api_key_opt
+        else None
+    )
+    star_recs = _load_star_records(args.star, client=compress_client, workers=args.workers)
     all_recs.extend(star_recs)
     if args.lxe.exists():
         all_recs.extend(json.loads(ln) for ln in args.lxe.read_text().splitlines() if ln.strip())
