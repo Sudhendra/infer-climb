@@ -137,7 +137,8 @@ class FireworksSamplerLLMClient:
         hf_tokenizer: str | None = None,
         reasoning_effort: str = "medium",
         base_url: str = SERVERLESS_TRAINING_URL,
-        timeout_s: float = 300.0,
+        timeout_s: float = 600.0,
+        max_retries: int = 4,
     ) -> None:
         resolved_snap, resolved_hf_tok = parse_sampler_uri(model_path, hf_tokenizer=hf_tokenizer)
         self.model = resolved_snap
@@ -145,6 +146,7 @@ class FireworksSamplerLLMClient:
         self.family = detect_model_family(resolved_hf_tok)
         self.reasoning_effort = reasoning_effort
         self.timeout_s = timeout_s
+        self.max_retries = max_retries
         (
             self._tok,
             self._tmpl,
@@ -182,20 +184,28 @@ class FireworksSamplerLLMClient:
         )
         prompt_ids = self._tok.encode(prompt_str, add_special_tokens=False).ids
         t0 = time.monotonic()
-        try:
-            params = sdk.SamplingParams(
-                max_tokens=max_tokens,
-                temperature=temperature,
-                stop=self._stop_strings,
-                seed=seed,
-            )
-            res = self._sampler.sample(
-                prompt=sdk.ModelInput.from_ints(prompt_ids),
-                num_samples=1,
-                sampling_params=params,
-            ).result(timeout=self.timeout_s)
-        except Exception as exc:
-            raise LLMError(f"Fireworks sampler error: {type(exc).__name__}: {exc}") from exc
+        params = sdk.SamplingParams(
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stop=self._stop_strings,
+            seed=seed,
+        )
+        last_exc: Exception | None = None
+        res = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                res = self._sampler.sample(
+                    prompt=sdk.ModelInput.from_ints(prompt_ids),
+                    num_samples=1,
+                    sampling_params=params,
+                ).result(timeout=self.timeout_s)
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    time.sleep(min(30.0, 3.0 * attempt))
+        if res is None:
+            raise LLMError(f"Fireworks sampler error: {type(last_exc).__name__}: {last_exc}") from last_exc
 
         wall_s = time.monotonic() - t0
         if not res.sequences:
