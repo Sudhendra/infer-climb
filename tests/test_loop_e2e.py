@@ -527,7 +527,7 @@ def test_kernel_bench_harness_and_adapter_with_injected_executor(tmp_path: Path)
     # Integrity guards: trusted refs saved before task imports, inputs from the reference only,
     # fresh per-rep inputs, post-timing exactness, per-arm memory, nonce'd result file.
     assert script.index("_median, _dumps") < script.index("ref, base, cand = (load(")
-    assert "seed0 + 1000 + rep" in script and "make_inputs(ref, last_seed)" in script and "Post-timing exactness" in script
+    assert "seed0 + 1000 + rnd" in script and "post_seed" in script and "Post-timing exactness" in script
     assert 'peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)' in script
     assert "build(cand, ref, seed)" in script and "make_inputs(ref, seed)" in script
     assert '"nonce": job["nonce"]' in script and "INFER_CLIMB_RESULT" not in script

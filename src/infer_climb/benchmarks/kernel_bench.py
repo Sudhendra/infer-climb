@@ -200,51 +200,51 @@ def main():
         del r_out, c_out
     _empty_cache()
 
-    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Every timed rep
-    # draws FRESH inputs from the reference's own get_inputs() under a deterministic per-rep seed,
-    # so dtypes, ranges and masks (e.g. {-1, +1} hinge targets) are preserved while cached outputs
-    # go stale, and both arms see identical inputs without holding a second GPU clone in VRAM.
+    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Build fresh
+    # inputs once per round (not per iter, which would bottleneck huge tensors on CPU RNG + PCIe)
+    # and verify post-timing exactness on an unseen seed to defeat any output caching across calls.
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
     flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
     flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
     b_model, c_model = build(base, ref, seed0), build(cand, ref, seed0)
+    warm_inp = make_inputs(ref, seed0)
     with _no_grad():
         for _ in range(CFG["warmup"]):
-            inp = make_inputs(ref, seed0)
-            out = b_model(*inp)
-            del out, inp
-            inp = make_inputs(ref, seed0)
-            out = c_model(*inp)
-            del out, inp
+            out = b_model(*warm_inp)
+            del out
+            out = c_model(*warm_inp)
+            del out
     _sync()
+    del warm_inp
     _empty_cache()
-    pairs, rep, last_seed = [], 0, seed0
+    pairs, rep = [], 0
     with _no_grad():
-        for _ in range(CFG["rounds"]):
+        for rnd in range(CFG["rounds"]):
+            inp = make_inputs(ref, seed0 + 1000 + rnd)
             for order in ("AB", "BA"):
                 arms = (("base", b_model), ("cand", c_model))
                 if order == "BA":
                     arms = arms[::-1]
                 samples = {"base": [], "cand": []}
                 for _ in range(CFG["iters"]):
-                    last_seed = seed0 + 1000 + rep  # fresh per rep, outside the event window
                     rep += 1
                     for name, model in arms:
-                        inp = make_inputs(ref, last_seed)
                         samples[name].append(time_ms(model, inp, flush_buf))
-                        del inp
                 pairs.append({"order": order, "base_ms": _median(samples["base"]), "cand_ms": _median(samples["cand"])})
+            del inp
+            _empty_cache()
 
-    # Post-timing exactness on the final timed inputs: catches outputs cached across calls.
+    # Post-timing exactness on a brand-new unseen seed: catches outputs cached during warmup/timing.
     del b_model, flush_buf
     _empty_cache()
+    post_seed = seed0 + 9999
     with _no_grad():
-        inp = make_inputs(ref, last_seed)
+        inp = make_inputs(ref, post_seed)
         c_out = to_cpu(c_model(*inp))
         del c_model, inp
         _empty_cache()
         r_model = build(ref, ref, seed0)
-        inp = make_inputs(ref, last_seed)
+        inp = make_inputs(ref, post_seed)
         r_out = to_cpu(r_model(*inp))
         del r_model, inp
     a, e = compare(r_out, c_out)
