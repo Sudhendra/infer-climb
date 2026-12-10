@@ -112,6 +112,10 @@ def as_list(out):
     return list(out) if isinstance(out, (tuple, list)) else [out]
 
 
+def to_cpu(out):
+    return [x.detach().cpu() if _is_tensor(x) else x for x in as_list(out)]
+
+
 def compare(r_out, c_out):
     """(max_abs_err, err) with err = max |c - r| / (atol / rtol + |r|).
 
@@ -145,16 +149,12 @@ def peak_mib(mod, ref, seed):
     _reset_peak()
     model, inputs = build(mod, ref, seed), make_inputs(ref, seed)
     with _no_grad():
-        model(*inputs)
+        out = model(*inputs)
     _sync()
     peak = _max_alloc() / MIB
-    del model, inputs
+    del out, model, inputs
     _empty_cache()
     return peak
-
-
-def clone_inputs(inputs):
-    return [x.clone() if _is_tensor(x) else x for x in inputs]
 
 
 def time_ms(model, inputs, flush_buf):
@@ -162,9 +162,10 @@ def time_ms(model, inputs, flush_buf):
     ev0, ev1 = _Event(enable_timing=True), _Event(enable_timing=True)
     flush_buf.zero_()  # cold L2: evict everything the previous call left resident
     ev0.record()
-    model(*inputs)
+    out = model(*inputs)
     ev1.record()
     _sync()
+    del out
     return ev0.elapsed_time(ev1)
 
 
@@ -179,33 +180,45 @@ def main():
     peaks = {"base": peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)}
 
     # Exactness: candidate vs the pinned ground-truth reference over several seeds.
+    # Run each arm sequentially and compare on CPU so huge-tensor ops (e.g. 7 GiB) fit on 24 GB GPUs.
     max_abs, err = 0.0, 0.0
     for seed in CFG["seeds"]:
-        r_model, c_model = build(ref, ref, seed), build(cand, ref, seed)
+        r_model = build(ref, ref, seed)
+        inp = make_inputs(ref, seed)
         with _no_grad():
-            r_out, c_out = r_model(*make_inputs(ref, seed)), c_model(*make_inputs(ref, seed))
+            r_out = to_cpu(r_model(*inp))
+        del r_model, inp
+        _empty_cache()
+        c_model = build(cand, ref, seed)
+        inp = make_inputs(ref, seed)
+        with _no_grad():
+            c_out = to_cpu(c_model(*inp))
+        del c_model, inp
+        _empty_cache()
         a, e = compare(r_out, c_out)
         max_abs, err = max(max_abs, a), max(err, e)
-        del r_model, c_model, r_out, c_out
+        del r_out, c_out
     _empty_cache()
 
     # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Every timed rep
-    # draws FRESH inputs from the reference's own get_inputs() under a per-rep seed, so dtypes,
-    # ranges and masks (e.g. {-1, +1} hinge targets) are preserved while cached outputs go stale.
-    # Inputs are built and uploaded before ev0.record(), and both arms of a rep get clones of the
-    # same inputs, so the pair is compared on identical data.
+    # draws FRESH inputs from the reference's own get_inputs() under a deterministic per-rep seed,
+    # so dtypes, ranges and masks (e.g. {-1, +1} hinge targets) are preserved while cached outputs
+    # go stale, and both arms see identical inputs without holding a second GPU clone in VRAM.
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
     flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
     flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
     b_model, c_model = build(base, ref, seed0), build(cand, ref, seed0)
-    warm = make_inputs(ref, seed0)
     with _no_grad():
         for _ in range(CFG["warmup"]):
-            b_model(*clone_inputs(warm))
-            c_model(*clone_inputs(warm))
+            inp = make_inputs(ref, seed0)
+            out = b_model(*inp)
+            del out, inp
+            inp = make_inputs(ref, seed0)
+            out = c_model(*inp)
+            del out, inp
     _sync()
-    del warm
-    pairs, rep, last = [], 0, None
+    _empty_cache()
+    pairs, rep, last_seed = [], 0, seed0
     with _no_grad():
         for _ in range(CFG["rounds"]):
             for order in ("AB", "BA"):
@@ -214,16 +227,26 @@ def main():
                     arms = arms[::-1]
                 samples = {"base": [], "cand": []}
                 for _ in range(CFG["iters"]):
-                    last = make_inputs(ref, seed0 + 1000 + rep)  # fresh per rep, outside the event window
+                    last_seed = seed0 + 1000 + rep  # fresh per rep, outside the event window
                     rep += 1
                     for name, model in arms:
-                        samples[name].append(time_ms(model, clone_inputs(last), flush_buf))
+                        inp = make_inputs(ref, last_seed)
+                        samples[name].append(time_ms(model, inp, flush_buf))
+                        del inp
                 pairs.append({"order": order, "base_ms": _median(samples["base"]), "cand_ms": _median(samples["cand"])})
 
     # Post-timing exactness on the final timed inputs: catches outputs cached across calls.
+    del b_model, flush_buf
+    _empty_cache()
     with _no_grad():
-        r_out = build(ref, ref, seed0)(*clone_inputs(last))
-        c_out = c_model(*clone_inputs(last))
+        inp = make_inputs(ref, last_seed)
+        c_out = to_cpu(c_model(*inp))
+        del c_model, inp
+        _empty_cache()
+        r_model = build(ref, ref, seed0)
+        inp = make_inputs(ref, last_seed)
+        r_out = to_cpu(r_model(*inp))
+        del r_model, inp
     a, e = compare(r_out, c_out)
     max_abs, err = max(max_abs, a), max(err, e)
 
