@@ -537,24 +537,49 @@ def main() -> None:
 
     print(f"  Kept {len(kept)} clean rows | dropped={dict(dropped_reasons)}")
 
-    # Step 4: Grouped train/val split by problem_name (so val tests unseen problems!)
-    print("[4/4] Performing grouped train/val split and final contamination audit...")
+    # Step 4: Stratified grouped train/val split by (mix, problem_name) so val covers all 4 mixes cleanly
+    # and zero problem_name leaks between train and val.
+    print("[4/4] Performing stratified grouped train/val split and final contamination audit...")
     rng = random.Random(args.seed)
-    by_group: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_mix_group: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     for rec in kept:
-        grp = str((rec.get("metadata") or {}).get("problem_name") or rec["id"])
-        by_group[grp].append(rec)
+        meta = rec.get("metadata") or {}
+        mix = str(meta.get("mix") or "unknown")
+        grp = str(meta.get("problem_name") or rec["id"])
+        by_mix_group[mix][grp].append(rec)
 
-    groups = list(by_group.keys())
-    rng.shuffle(groups)
-    target_val = max(20, int(len(kept) * args.val_fraction))
     val_recs: list[dict[str, Any]] = []
+    train_by_mix: dict[str, list[dict[str, Any]]] = defaultdict(list)
+
+    for mix, grp_map in sorted(by_mix_group.items()):
+        mix_total = sum(len(v) for v in grp_map.values())
+        target_mix_val = max(8, int(round(mix_total * args.val_fraction)))
+        groups = list(grp_map.keys())
+        rng.shuffle(groups)
+        # Prefer moderate-sized groups for val so a single huge problem doesn't eat >50% of val
+        groups.sort(key=lambda g: 0 if len(grp_map[g]) <= max(25, target_mix_val) else 1)
+        mix_val: list[dict[str, Any]] = []
+        for g in groups:
+            if len(mix_val) < target_mix_val and (len(mix_val) + len(grp_map[g]) <= target_mix_val + 15 or not mix_val):
+                mix_val.extend(grp_map[g])
+            else:
+                train_by_mix[mix].extend(grp_map[g])
+        val_recs.extend(mix_val)
+
+    # Balance training mix: cap lxe_decisions at 580 (~25%) and oversample high-signal on-policy star_l4 2x (~15%)
+    if len(train_by_mix["lxe_decisions"]) > 580:
+        rng.shuffle(train_by_mix["lxe_decisions"])
+        train_by_mix["lxe_decisions"] = train_by_mix["lxe_decisions"][:580]
+
     train_recs: list[dict[str, Any]] = []
-    for g in groups:
-        if len(val_recs) < target_val and len(by_group[g]) <= target_val // 2 + 5:
-            val_recs.extend(by_group[g])
-        else:
-            train_recs.extend(by_group[g])
+    for mix, rows in train_by_mix.items():
+        train_recs.extend(rows)
+        if mix == "star_l4":
+            for r in rows:
+                dup = json.loads(json.dumps(r))
+                dup["id"] = f"{r['id']}:up2"
+                train_recs.append(dup)
+
     rng.shuffle(train_recs)
     rng.shuffle(val_recs)
 
