@@ -112,20 +112,18 @@ def as_list(out):
     return list(out) if isinstance(out, (tuple, list)) else [out]
 
 
-def to_cpu(out):
-    return [x.detach().cpu() if _is_tensor(x) else x for x in as_list(out)]
-
-
 def compare(r_out, c_out):
     """(max_abs_err, err) with err = max |c - r| / (atol / rtol + |r|).
 
-    err <= rtol  <=>  torch.allclose(c, r, atol=atol, rtol=rtol), so elements near zero are judged
-    against atol instead of blowing up a raw relative error.
+    Evaluated in 32M-element GPU chunks so huge-tensor ops (e.g. 7 GiB) stay under 256 MiB scratch
+    VRAM on 24 GB L4 GPUs while running in milliseconds instead of minutes on CPU.
     """
     rs, cs = as_list(r_out), as_list(c_out)
     if len(rs) != len(cs):
         return INF, INF
     max_abs = err = 0.0
+    scale = CFG["atol"] / CFG["rtol"]
+    chunk = 32 * 1024 * 1024
     for r, c in zip(rs, cs):
         if _is_tensor(r) != _is_tensor(c):
             return INF, INF
@@ -133,13 +131,19 @@ def compare(r_out, c_out):
             if r != c:
                 return INF, INF
             continue
-        if r.shape != c.shape or not _isfinite(c).all():
+        if r.shape != c.shape:
             return INF, INF
-        r, c = r.float(), c.float()
-        d = (r - c).abs()
-        if d.numel():
+        rf, cf = r.reshape(-1), c.reshape(-1)
+        n = rf.numel()
+        for off in range(0, n, chunk):
+            rc = rf[off : off + chunk].float()
+            cc = cf[off : off + chunk].float()
+            if not _isfinite(cc).all():
+                return INF, INF
+            d = (rc - cc).abs()
             max_abs = max(max_abs, d.max().item())
-            err = max(err, (d / (CFG["atol"] / CFG["rtol"] + r.abs())).max().item())
+            err = max(err, (d / (scale + rc.abs())).max().item())
+            del rc, cc, d
     return max_abs, err
 
 
@@ -180,43 +184,38 @@ def main():
     peaks = {"base": peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)}
 
     # Exactness: candidate vs the pinned ground-truth reference over several seeds.
-    # Run each arm sequentially and compare on CPU so huge-tensor ops (e.g. 7 GiB) fit on 24 GB GPUs.
+    # Free inputs before chunked GPU compare so 7 GiB-tensor ops fit cleanly in 24 GB VRAM.
     max_abs, err = 0.0, 0.0
     for seed in CFG["seeds"]:
-        r_model = build(ref, ref, seed)
+        r_model, c_model = build(ref, ref, seed), build(cand, ref, seed)
         inp = make_inputs(ref, seed)
         with _no_grad():
-            r_out = to_cpu(r_model(*inp))
-        del r_model, inp
-        _empty_cache()
-        c_model = build(cand, ref, seed)
-        inp = make_inputs(ref, seed)
-        with _no_grad():
-            c_out = to_cpu(c_model(*inp))
-        del c_model, inp
+            r_out = r_model(*inp)
+            del r_model
+            c_out = c_model(*inp)
+            del c_model, inp
         _empty_cache()
         a, e = compare(r_out, c_out)
         max_abs, err = max(max_abs, a), max(err, e)
         del r_out, c_out
-    _empty_cache()
+        _empty_cache()
 
     # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Build fresh
-    # inputs once per round (not per iter, which would bottleneck huge tensors on CPU RNG + PCIe)
-    # and verify post-timing exactness on an unseen seed to defeat any output caching across calls.
+    # inputs once per round (not per iter) and adapt iters for slow >50 ms ops so every eval finishes
+    # well inside the timeout on L4/A10G GPUs.
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
     flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
     flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
     b_model, c_model = build(base, ref, seed0), build(cand, ref, seed0)
     warm_inp = make_inputs(ref, seed0)
+    probe_ms = 1.0
     with _no_grad():
         for _ in range(CFG["warmup"]):
-            out = b_model(*warm_inp)
-            del out
-            out = c_model(*warm_inp)
-            del out
-    _sync()
+            probe_ms = time_ms(b_model, warm_inp, flush_buf)
+            _ = time_ms(c_model, warm_inp, flush_buf)
     del warm_inp
     _empty_cache()
+    eff_iters = min(CFG["iters"], max(5, int(1500.0 / max(probe_ms, 0.1))))
     pairs, rep = [], 0
     with _no_grad():
         for rnd in range(CFG["rounds"]):
@@ -226,7 +225,7 @@ def main():
                 if order == "BA":
                     arms = arms[::-1]
                 samples = {"base": [], "cand": []}
-                for _ in range(CFG["iters"]):
+                for _ in range(eff_iters):
                     rep += 1
                     for name, model in arms:
                         samples[name].append(time_ms(model, inp, flush_buf))
@@ -239,14 +238,13 @@ def main():
     _empty_cache()
     post_seed = seed0 + 9999
     with _no_grad():
-        inp = make_inputs(ref, post_seed)
-        c_out = to_cpu(c_model(*inp))
-        del c_model, inp
-        _empty_cache()
         r_model = build(ref, ref, seed0)
         inp = make_inputs(ref, post_seed)
-        r_out = to_cpu(r_model(*inp))
+        c_out = c_model(*inp)
+        del c_model
+        r_out = r_model(*inp)
         del r_model, inp
+    _empty_cache()
     a, e = compare(r_out, c_out)
     max_abs, err = max(max_abs, a), max(err, e)
 

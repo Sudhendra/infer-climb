@@ -79,6 +79,8 @@ def container_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
 @app.function(
     image=image,
     gpu=DEFAULT_GPU,
+    cpu=4.0,
+    memory=16384,
     timeout=DEFAULT_TIMEOUT_S + CONTAINER_SLACK_S,
     scaledown_window=WARM_CONTAINER_S,
     block_network=True,
