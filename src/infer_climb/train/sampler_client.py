@@ -7,6 +7,7 @@ dedicated GPU cost — works identically for both ``glm-5p3-flash`` and ``inklin
 
 from __future__ import annotations
 
+import re
 import time
 from typing import Any
 
@@ -14,23 +15,115 @@ import fireworks.training.sdk as sdk
 
 from infer_climb.loop.runner import LLMError, LLMResponse
 from infer_climb.train.fireworks_smoke import (
-    DEFAULT_HF_TOKENIZER,
     SERVERLESS_TRAINING_URL,
-    load_glm_tokenizer,
+    detect_model_family,
+    load_chat_tokenizer,
+    normalize_reasoning_effort,
+    resolve_hf_tokenizer,
 )
+
+_INKLING_BLOCK_RE = re.compile(
+    r"(?:<\|message_model\|>)?(<\|content_thinking\|>|<\|content_text\|>)"
+    r"(.*?)"
+    r"(?=<\|end_message\|>|<\|message_model\|>|<\|content_thinking\|>|<\|content_text\|>|<\|content_model_end_sampling\|>|\Z)",
+    re.DOTALL,
+)
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL)
+
+
+def parse_sampler_uri(uri: str, hf_tokenizer: str | None = None) -> tuple[str, str]:
+    """Parse ``fw-sampler://[family_or_repo::]<snapshot>`` into ``(snapshot_path, hf_tokenizer_repo)``.
+
+    Examples:
+        - ``fw-sampler://train-wreck/run-1/ckpt`` -> ``("train-wreck/run-1/ckpt", "zai-org/GLM-5.3-Flash")``
+        - ``fw-sampler://inkling::train-wreck/run-1/ckpt`` -> ``("train-wreck/run-1/ckpt", "thinkingmachines/Inkling-2-Small")``
+        - ``fw-sampler://train-wreck/run-1/inkling-smoke-2`` -> ``("train-wreck/run-1/inkling-smoke-2", "thinkingmachines/Inkling-2-Small")``
+    """
+    raw = uri.removeprefix("fw-sampler://").strip()
+    prefix: str | None = None
+    if "::" in raw:
+        prefix, snap = raw.split("::", 1)
+        prefix = prefix.strip()
+        snap = snap.strip()
+    else:
+        snap = raw
+
+    if hf_tokenizer:
+        resolved_tok = resolve_hf_tokenizer(hf_tokenizer=hf_tokenizer)
+    elif prefix:
+        resolved_tok = resolve_hf_tokenizer(hf_tokenizer=prefix)
+    else:
+        resolved_tok = resolve_hf_tokenizer(base_model=snap)
+    return snap, resolved_tok
+
+
+def split_reasoning_and_content(decoded: str, *, starts_in_think: bool = True) -> tuple[str, str]:
+    """Split raw decoded completion into ``(reasoning_content, content)`` across model families.
+
+    - GLM-5.3-Flash (``starts_in_think=True``): prompt ends with ``<think>``, so completion
+      starts inside reasoning and closes with ``</think>``.
+    - Inkling-2-Small (``starts_in_think=False``): completion uses
+      ``<|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>``.
+    - Generic ``<think>...</think>`` models (``starts_in_think=False``): extracts think blocks.
+
+    In all truncated-reasoning cases (no visible text after reasoning), returns ``content``
+    prefixed with an unclosed ``<think>`` so downstream ``strip_reasoning()`` detects
+    truncation instead of harvesting draft code.
+    """
+    if starts_in_think:
+        end_tag = "</think>"
+        idx = decoded.find(end_tag)
+        if idx != -1:
+            reasoning = decoded[:idx].strip()
+            content = decoded[idx + len(end_tag) :].strip()
+            return reasoning, content
+        return decoded.strip(), f"<think>{decoded}"
+
+    # Inkling-2-Small structured special-token blocks
+    if (
+        "<|content_thinking|>" in decoded
+        or "<|content_text|>" in decoded
+        or "<|message_model|>" in decoded
+    ):
+        thinking_parts: list[str] = []
+        text_parts: list[str] = []
+        for tag, body in _INKLING_BLOCK_RE.findall(decoded):
+            if tag == "<|content_thinking|>":
+                thinking_parts.append(body.strip())
+            elif tag == "<|content_text|>":
+                text_parts.append(body.strip())
+        reasoning = "\n\n".join(p for p in thinking_parts if p).strip()
+        content = "\n".join(p for p in text_parts if p).strip()
+        if thinking_parts and not text_parts:
+            return reasoning, f"<think>{reasoning}"
+        return reasoning, content
+
+    # Generic <think>...</think> when prompt did not open <think>
+    if "<think>" in decoded:
+        if "</think>" in decoded:
+            thoughts = [m.strip() for m in _THINK_BLOCK_RE.findall(decoded) if m.strip()]
+            content = _THINK_BLOCK_RE.sub("", decoded).strip()
+            return "\n\n".join(thoughts), content
+        after = decoded.split("<think>", 1)[1].strip()
+        return after, decoded
+
+    return "", decoded.strip()
 
 
 def _split_think_prefix(decoded: str) -> tuple[str, str]:
-    """GLM-5.3-Flash's generation prompt ends with ``<think>``, so completion starts inside reasoning."""
-    end_tag = "</think>"
-    idx = decoded.find(end_tag)
-    if idx != -1:
-        reasoning = decoded[:idx].strip()
-        content = decoded[idx + len(end_tag) :].strip()
-        return reasoning, content
-    # If </think> never appeared (e.g. truncated at max_tokens), keep raw text inside <think>
-    # so strip_reasoning() properly detects truncation instead of harvesting draft code.
-    return decoded.strip(), f"<think>{decoded}"
+    """Backward-compatible GLM-5.3-Flash splitter (prompt ended with ``<think>``)."""
+    return split_reasoning_and_content(decoded, starts_in_think=True)
+
+
+def _strip_trailing_stops(text: str, stop_strings: list[str]) -> str:
+    changed = True
+    while changed:
+        changed = False
+        for stop_tok in stop_strings:
+            if stop_tok and text.endswith(stop_tok):
+                text = text[: -len(stop_tok)]
+                changed = True
+    return text
 
 
 class FireworksSamplerLLMClient:
@@ -41,17 +134,27 @@ class FireworksSamplerLLMClient:
         model_path: str,
         *,
         api_key: str,
-        hf_tokenizer: str = DEFAULT_HF_TOKENIZER,
+        hf_tokenizer: str | None = None,
         reasoning_effort: str = "medium",
         base_url: str = SERVERLESS_TRAINING_URL,
         timeout_s: float = 300.0,
     ) -> None:
-        self.model = model_path
+        resolved_snap, resolved_hf_tok = parse_sampler_uri(model_path, hf_tokenizer=hf_tokenizer)
+        self.model = resolved_snap
+        self.hf_tokenizer = resolved_hf_tok
+        self.family = detect_model_family(resolved_hf_tok)
         self.reasoning_effort = reasoning_effort
         self.timeout_s = timeout_s
-        self._tok, self._tmpl, _eos_id = load_glm_tokenizer(hf_tokenizer)
+        (
+            self._tok,
+            self._tmpl,
+            self._eos_id,
+            self._stop_strings,
+            self._starts_in_think,
+            self._template_kwargs,
+        ) = load_chat_tokenizer(resolved_hf_tok)
         self._svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=base_url)
-        self._sampler = self._svc.create_sampling_client(model_path=model_path)
+        self._sampler = self._svc.create_sampling_client(model_path=resolved_snap)
 
     def close(self) -> None:
         self._svc.close()
@@ -70,14 +173,12 @@ class FireworksSamplerLLMClient:
         max_tokens: int = 16384,
         seed: int | None = None,
     ) -> LLMResponse:
-        # Map "medium" -> GLM template's "low"/"high" cleanly? Keep exact template kwarg
-        eff = self.reasoning_effort
-        if eff == "medium":
-            eff = "low"
+        kw = dict(self._template_kwargs)
+        kw["reasoning_effort"] = normalize_reasoning_effort(self.family, self.reasoning_effort)
         prompt_str = self._tmpl.render(
             messages=messages,
             add_generation_prompt=True,
-            reasoning_effort=eff,
+            **kw,
         )
         prompt_ids = self._tok.encode(prompt_str, add_special_tokens=False).ids
         t0 = time.monotonic()
@@ -85,7 +186,7 @@ class FireworksSamplerLLMClient:
             params = sdk.SamplingParams(
                 max_tokens=max_tokens,
                 temperature=temperature,
-                stop=["<|endoftext|>", "<|user|>"],
+                stop=self._stop_strings,
                 seed=seed,
             )
             res = self._sampler.sample(
@@ -102,10 +203,8 @@ class FireworksSamplerLLMClient:
         seq = res.sequences[0]
         comp_ids = list(seq.tokens)
         decoded = self._tok.decode(comp_ids, skip_special_tokens=False)
-        for stop_tok in ("<|endoftext|>", "<|user|>"):
-            if decoded.endswith(stop_tok):
-                decoded = decoded[: -len(stop_tok)]
-        reasoning, content = _split_think_prefix(decoded)
+        decoded = _strip_trailing_stops(decoded, self._stop_strings)
+        reasoning, content = split_reasoning_and_content(decoded, starts_in_think=self._starts_in_think)
         stop_reason = str(getattr(seq, "stop_reason", "") or "stop").lower()
         finish_reason = "length" if "length" in stop_reason else "stop"
         reas_toks = len(self._tok.encode(reasoning, add_special_tokens=False).ids) if reasoning else 0

@@ -84,17 +84,19 @@ def _make_llm(
     base_url: str,
     api_key: Optional[str],
     reasoning_effort: Optional[str] = None,
+    hf_tokenizer: Optional[str] = None,
 ) -> LLMClient:
     if model == "mock":
         return MockLLMClient()
     if model.startswith("fw-sampler://"):
-        from infer_climb.train.sampler_client import FireworksSamplerLLMClient
+        from infer_climb.train.sampler_client import FireworksSamplerLLMClient, parse_sampler_uri
 
-        snap = model.removeprefix("fw-sampler://")
+        snap, resolved_tok = parse_sampler_uri(model, hf_tokenizer=hf_tokenizer)
         key = api_key or os.environ.get("FIREWORKS_API_KEY", "")
         return FireworksSamplerLLMClient(
             snap,
             api_key=key,
+            hf_tokenizer=resolved_tok,
             reasoning_effort=reasoning_effort or "medium",
         )
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else None
@@ -198,6 +200,9 @@ def trap_eval(
         DEFAULT_BASE_URL, help="OpenAI-compatible base URL (accounts/fireworks/* models default to Fireworks)."
     ),
     api_key: Optional[str] = typer.Option(None, help="API key (default: by host, FIREWORKS_API_KEY / OPENAI_API_KEY)."),
+    hf_tokenizer: Optional[str] = typer.Option(
+        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// models."
+    ),
     predictions: Optional[Path] = typer.Option(None, exists=True, help="Score a {id: label} JSON file instead of a model."),
     lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout for KB arms (else the live API is used)."),
     out: Optional[Path] = typer.Option(None, help="Write the full report JSON here."),
@@ -219,7 +224,7 @@ def trap_eval(
         llm = (
             MockLLMClient(responses=["<label>reject</label>"])
             if model == "mock"
-            else _make_llm(model, base_url, api_key)
+            else _make_llm(model, base_url, api_key, hf_tokenizer=hf_tokenizer)
         )
         report = run_trap_eval(
             cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,
@@ -369,6 +374,9 @@ def run(
     reasoning_effort: Optional[str] = typer.Option(
         None, help="Optional reasoning_effort (e.g. low | medium | high) passed in extra_body."
     ),
+    hf_tokenizer: Optional[str] = typer.Option(
+        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// models."
+    ),
     seed: Optional[int] = typer.Option(None, help="Sampling seed."),
     task_id: Optional[str] = typer.Option(None, help="Run only this task id (fast smoke tests)."),
     use_lxe_kb: bool = typer.Option(False, "--use-lxe-kb", help="Give the model the lxe knowledge-base tool."),
@@ -414,7 +422,7 @@ def run(
             out.write_text("".join(ln + "\n" for ln in kept_lines), encoding="utf-8")
         tasks = [t for t in tasks if t.task_id not in completed]
         typer.echo(f"resume: skipping {len(completed)} completed tasks, running {len(tasks)} remaining")
-    llm = _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort)
+    llm = _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort, hf_tokenizer=hf_tokenizer)
     kb = LxeKnowledgeBase(local_repo=lxe_repo) if use_lxe_kb else None
     cfg = HillClimbConfig(
         arm=arm,  # type: ignore[arg-type]

@@ -1,14 +1,14 @@
-"""5-step Fireworks Serverless Training API smoke test.
+"""Fireworks Serverless Training API smoke test (multi-model: GLM-5.3-Flash & Inkling-2-Small).
 
 Verifies the full end-to-end lifecycle on ``accounts/fireworks/models/glm-5p3-flash``
-(free tier, LoRA r=32, attention+MLP only, zero local PyTorch required):
+or ``accounts/fireworks/models/inkling-2-small`` (free tier, LoRA r=32, attention+MLP
+only, zero local PyTorch required):
   1. Connect to Fireworks Serverless Training API (``training_tier="free"``).
-  2. Run 5 SFT steps with assistant-only cross-entropy loss masking.
+  2. Run SFT steps with assistant-only cross-entropy loss masking.
   3. Save a sampler checkpoint (``save_weights_for_sampler``).
-  4. Promote the checkpoint to a Fireworks account model (``promote_session_checkpoint``).
-  5. Test serverless inference on the promoted LoRA model.
-  6. Download the LoRA PEFT weights via ``firectl model download`` and inspect
-     ``adapter_config.json`` + ``adapter_model.safetensors``.
+  4. Optionally sample directly from the saved snapshot via ``FireworksSamplerLLMClient``.
+  5. Optionally promote the checkpoint to a Fireworks account model, test serverless
+     inference, and inspect downloaded PEFT weights.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -35,6 +36,15 @@ SERVERLESS_TRAINING_URL = "https://api.fireworks.ai/training/v1/serverless"
 INFERENCE_BASE_URL = "https://api.fireworks.ai/inference/v1"
 DEFAULT_BASE_MODEL = "accounts/fireworks/models/glm-5p3-flash"
 DEFAULT_HF_TOKENIZER = "zai-org/GLM-5.3-Flash"
+INKLING_BASE_MODEL = "accounts/fireworks/models/inkling-2-small"
+INKLING_HF_TOKENIZER = "thinkingmachines/Inkling-2-Small"
+
+MODEL_FAMILY_DEFAULTS: dict[str, tuple[str, str]] = {
+    "glm": (DEFAULT_BASE_MODEL, DEFAULT_HF_TOKENIZER),
+    "inkling": (INKLING_BASE_MODEL, INKLING_HF_TOKENIZER),
+}
+
+_GENERATION_TAG_RE = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 
 
 SMOKE_EXAMPLES: list[dict[str, str]] = [
@@ -81,16 +91,145 @@ SMOKE_EXAMPLES: list[dict[str, str]] = [
 ]
 
 
-def load_glm_tokenizer(hf_repo: str = DEFAULT_HF_TOKENIZER) -> tuple[Tokenizer, jinja2.Template, int]:
-    tok = Tokenizer.from_file(hf_hub_download(hf_repo, "tokenizer.json"))
-    ct_src = Path(hf_hub_download(hf_repo, "chat_template.jinja")).read_text()
-    gen_cfg = json.loads(Path(hf_hub_download(hf_repo, "generation_config.json")).read_text())
-    eos = gen_cfg.get("eos_token_id", 154820)
-    eos_id = eos[0] if isinstance(eos, list) else int(eos)
+def detect_model_family(model_or_repo: str | None) -> str:
+    """Detect model family (``'inkling'`` or ``'glm'``) from a model ID, snapshot path, or HF repo."""
+    text = (model_or_repo or "").strip().lower()
+    if "inkling" in text:
+        return "inkling"
+    return "glm"
 
+
+def resolve_hf_tokenizer(base_model: str | None = None, hf_tokenizer: str | None = None) -> str:
+    """Resolve an HF tokenizer repo from an explicit repo/alias or by auto-detecting from ``base_model``."""
+    if hf_tokenizer:
+        alias = hf_tokenizer.strip().lower()
+        if alias in MODEL_FAMILY_DEFAULTS:
+            return MODEL_FAMILY_DEFAULTS[alias][1]
+        return hf_tokenizer.strip()
+    family = detect_model_family(base_model or DEFAULT_BASE_MODEL)
+    return MODEL_FAMILY_DEFAULTS[family][1]
+
+
+def normalize_reasoning_effort(family: str, reasoning_effort: str | None, *, default: str = "low") -> str:
+    """Map generic effort names onto the valid enum accepted by each family's chat template."""
+    eff = (reasoning_effort or default).strip().lower()
+    if family == "inkling":
+        valid_inkling = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+        if eff in valid_inkling:
+            return eff
+        return default
+    # GLM-5.3-Flash template checks `reasoning_effort in ['low', 'high'] else 'max'`
+    if eff in ("none", "minimal", "low", "medium"):
+        return "low"
+    if eff == "high":
+        return "high"
+    if eff in ("xhigh", "max"):
+        return "max"
+    return "low"
+
+
+def compile_chat_template(template_src: str) -> jinja2.Template:
+    """Compile an HF ``chat_template.jinja`` source string into a Jinja2 Template.
+
+    Handles ``{%- generation -%}`` / ``{%- endgeneration -%}`` tags, ``tojson`` kwargs
+    (``ensure_ascii``, ``sort_keys``, ``separators``), and ``raise_exception``.
+    """
+    cleaned = _GENERATION_TAG_RE.sub("", template_src)
     env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
-    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False)
-    tmpl = env.from_string(ct_src)
+
+    def _tojson(v: Any, **kw: Any) -> str:
+        return json.dumps(
+            v,
+            ensure_ascii=kw.get("ensure_ascii", False),
+            sort_keys=kw.get("sort_keys", False),
+            separators=kw.get("separators"),
+        )
+
+    def _raise_exception(msg: str) -> Any:
+        raise jinja2.TemplateRuntimeError(str(msg))
+
+    env.filters["tojson"] = _tojson
+    env.globals["raise_exception"] = _raise_exception
+    return env.from_string(cleaned)
+
+
+def _extract_stop_strings(
+    tok: Tokenizer,
+    gen_cfg: dict[str, Any],
+    tok_cfg: dict[str, Any],
+    eos_ids: list[int],
+) -> list[str]:
+    """Derive turn-ending stop strings dynamically from tokenizer & generation configs."""
+    stops: list[str] = []
+
+    def _add(s: str | None) -> None:
+        if s and s not in stops:
+            stops.append(s)
+
+    for tid in eos_ids:
+        _add(tok.decode([int(tid)], skip_special_tokens=False))
+
+    pad_id = gen_cfg.get("pad_token_id")
+    if isinstance(pad_id, int):
+        _add(tok.decode([pad_id], skip_special_tokens=False))
+
+    eos_tok = tok_cfg.get("eos_token")
+    if isinstance(eos_tok, dict):
+        eos_tok = eos_tok.get("content")
+    if isinstance(eos_tok, str):
+        _add(eos_tok)
+
+    extra = tok_cfg.get("extra_special_tokens")
+    if isinstance(extra, dict):
+        for k in ("content_model_end_sampling", "endoftext", "message_user"):
+            v = extra.get(k)
+            if isinstance(v, str):
+                _add(v)
+    elif isinstance(extra, list):
+        for tok_str in extra:
+            if tok_str in ("<|endoftext|>", "<|user|>", "<|message_user|>", "<|content_model_end_sampling|>"):
+                _add(tok_str)
+
+    return stops
+
+
+def load_chat_tokenizer(
+    hf_repo: str = DEFAULT_HF_TOKENIZER,
+) -> tuple[Tokenizer, jinja2.Template, int, list[str], bool, dict[str, Any]]:
+    """Load tokenizer, compiled Jinja chat template, EOS id, stop strings, think-prefix flag, and template kwargs.
+
+    Works cleanly for both ``zai-org/GLM-5.3-Flash`` and ``thinkingmachines/Inkling-2-Small``
+    (downloads ONLY small tokenizer/config files, never model weights).
+    """
+    resolved_repo = resolve_hf_tokenizer(hf_tokenizer=hf_repo)
+    tok = Tokenizer.from_file(hf_hub_download(resolved_repo, "tokenizer.json"))
+    ct_src = Path(hf_hub_download(resolved_repo, "chat_template.jinja")).read_text(encoding="utf-8")
+    gen_cfg = json.loads(Path(hf_hub_download(resolved_repo, "generation_config.json")).read_text(encoding="utf-8"))
+    tok_cfg = json.loads(Path(hf_hub_download(resolved_repo, "tokenizer_config.json")).read_text(encoding="utf-8"))
+
+    eos = gen_cfg.get("eos_token_id", 154820)
+    eos_ids = [int(x) for x in eos] if isinstance(eos, list) else [int(eos)]
+    eos_id = eos_ids[0]
+
+    tmpl = compile_chat_template(ct_src)
+    stop_strings = _extract_stop_strings(tok, gen_cfg, tok_cfg, eos_ids)
+
+    family = detect_model_family(resolved_repo)
+    template_kwargs: dict[str, Any] = {"reasoning_effort": normalize_reasoning_effort(family, "low")}
+
+    probe_prompt = tmpl.render(
+        messages=[{"role": "system", "content": "s"}, {"role": "user", "content": "u"}],
+        add_generation_prompt=True,
+        **template_kwargs,
+    )
+    starts_in_think = probe_prompt.endswith("<think>") or probe_prompt.endswith("<|content_thinking|>")
+
+    return tok, tmpl, eos_id, stop_strings, starts_in_think, template_kwargs
+
+
+def load_glm_tokenizer(hf_repo: str = DEFAULT_HF_TOKENIZER) -> tuple[Tokenizer, jinja2.Template, int]:
+    """Backward-compatible wrapper returning ``(tok, tmpl, eos_id)``."""
+    tok, tmpl, eos_id, _stops, _starts_in_think, _kw = load_chat_tokenizer(hf_repo)
     return tok, tmpl, eos_id
 
 
@@ -100,6 +239,7 @@ def build_sft_datum(
     eos_id: int,
     example: dict[str, str],
     reasoning_effort: str = "low",
+    template_kwargs: dict[str, Any] | None = None,
 ) -> sdk.Datum:
     prompt_msgs = [
         {"role": "system", "content": example["system"]},
@@ -112,12 +252,15 @@ def build_sft_datum(
             "content": example["assistant"],
         }
     ]
-    prompt_str = tmpl.render(messages=prompt_msgs, add_generation_prompt=True, reasoning_effort=reasoning_effort)
-    full_str = tmpl.render(messages=full_msgs, add_generation_prompt=False, reasoning_effort=reasoning_effort)
+    kw = dict(template_kwargs) if template_kwargs is not None else {"reasoning_effort": reasoning_effort}
+    prompt_str = tmpl.render(messages=prompt_msgs, add_generation_prompt=True, **kw)
+    full_str = tmpl.render(messages=full_msgs, add_generation_prompt=False, **kw)
     assert full_str.startswith(prompt_str), "Template mismatch: full string does not start with prompt"
 
     prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
-    full_ids = tok.encode(full_str, add_special_tokens=False).ids + [eos_id]
+    full_ids = tok.encode(full_str, add_special_tokens=False).ids
+    if not full_ids or full_ids[-1] != eos_id:
+        full_ids = full_ids + [eos_id]
     assert full_ids[: len(prompt_ids)] == prompt_ids, "Token prefix mismatch between prompt and full sequence"
 
     input_ids = full_ids[:-1]
@@ -163,22 +306,31 @@ def _get_account_id(api_key: str) -> str:
 
 def run_smoke(
     base_model: str = DEFAULT_BASE_MODEL,
+    hf_tokenizer: str | None = None,
     output_model_id: str = "infer-climb-smoke-glm53",
     steps: int = 5,
     rank: int = 32,
     lr: float = 1e-4,
     cleanup_model: bool = False,
+    ckpt_label: str | None = None,
+    skip_promote: bool = False,
+    test_sampler: bool = False,
 ) -> dict[str, Any]:
     api_key = os.environ.get("FIREWORKS_API_KEY")
     if not api_key:
         raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
 
+    resolved_hf_tok = resolve_hf_tokenizer(base_model=base_model, hf_tokenizer=hf_tokenizer)
+    family = detect_model_family(resolved_hf_tok)
     account_id = _get_account_id(api_key)
-    print(f"[1/6] Loading tokenizer ({DEFAULT_HF_TOKENIZER}) for account={account_id}...")
-    tok, tmpl, eos_id = load_glm_tokenizer()
-    batch = [build_sft_datum(tok, tmpl, eos_id, ex) for ex in SMOKE_EXAMPLES]
+    print(f"[1/6] Loading tokenizer ({resolved_hf_tok}, family={family}) for account={account_id}...")
+    tok, tmpl, eos_id, stop_strings, starts_in_think, template_kwargs = load_chat_tokenizer(resolved_hf_tok)
+    batch = [build_sft_datum(tok, tmpl, eos_id, ex, template_kwargs=template_kwargs) for ex in SMOKE_EXAMPLES]
     total_toks = sum(len(d.model_input.to_ints()) for d in batch)
-    print(f"      Built batch of {len(batch)} datums ({total_toks} input tokens/step).")
+    print(
+        f"      Built batch of {len(batch)} datums ({total_toks} input tokens/step) | "
+        f"eos_id={eos_id} stops={stop_strings} starts_in_think={starts_in_think}"
+    )
 
     print(f"[2/6] Connecting to Fireworks Serverless Training API ({base_model}, rank={rank}, tier=free)...")
     t0 = time.monotonic()
@@ -186,9 +338,12 @@ def run_smoke(
     result_summary: dict[str, Any] = {
         "account_id": account_id,
         "base_model": base_model,
+        "hf_tokenizer": resolved_hf_tok,
+        "family": family,
         "output_model_id": output_model_id,
         "steps": [],
     }
+    full_model_name = f"accounts/{account_id}/models/{output_model_id}"
     try:
         trainer = svc.create_lora_training_client(
             base_model=base_model,
@@ -214,44 +369,82 @@ def run_smoke(
             print(f"      step {step}/{steps}: loss={loss} metrics={metrics} ({dt:.2f}s)")
             result_summary["steps"].append({"step": step, "loss": loss, "metrics": metrics, "wall_s": round(dt, 2)})
 
-        ckpt_label = f"smoke-step-{steps}"
-        print(f"[4/6] Saving sampler checkpoint '{ckpt_label}'...")
-        save_res = trainer.save_weights_for_sampler(ckpt_label).result()
-        print(f"      Saved sampler snapshot: path={getattr(save_res, 'path', save_res)}")
-        result_summary["sampler_snapshot"] = getattr(save_res, "path", str(save_res))
+        label = ckpt_label or f"smoke-step-{steps}"
+        print(f"[4/6] Saving sampler checkpoint '{label}'...")
+        save_res = trainer.save_weights_for_sampler(label).result()
+        snap_path = getattr(save_res, "path", str(save_res))
+        print(f"      Saved sampler snapshot: path={snap_path}")
+        result_summary["sampler_snapshot"] = snap_path
 
-        ctrl = sdk.FireworksClient(api_key=api_key)
-        # Wait briefly for GCS checkpoint scan to see the newly saved checkpoint
-        promotable = None
-        for attempt in range(10):
-            ckpts = ctrl.list_training_session_checkpoints(session_name)
-            cands = [c for c in ckpts if c.get("promotable")]
-            if cands:
-                promotable = max(
-                    cands,
-                    key=lambda row: datetime.fromisoformat(row["createTime"].replace("Z", "+00:00")),
-                )
-                break
-            time.sleep(2.0)
-        if not promotable:
-            raise RuntimeError(f"No promotable checkpoint found in session {session_name}; saw {ckpts}")
-        print(f"      Found promotable checkpoint: {promotable['name']} (type={promotable.get('checkpointType')})")
+        if not skip_promote:
+            ctrl = sdk.FireworksClient(api_key=api_key)
+            # Wait briefly for GCS checkpoint scan to see the newly saved checkpoint
+            promotable = None
+            for _attempt in range(10):
+                ckpts = ctrl.list_training_session_checkpoints(session_name)
+                cands = [c for c in ckpts if c.get("promotable")]
+                if cands:
+                    promotable = max(
+                        cands,
+                        key=lambda row: datetime.fromisoformat(row["createTime"].replace("Z", "+00:00")),
+                    )
+                    break
+                time.sleep(2.0)
+            if not promotable:
+                raise RuntimeError(f"No promotable checkpoint found in session {session_name}; saw {ckpts}")
+            print(f"      Found promotable checkpoint: {promotable['name']} (type={promotable.get('checkpointType')})")
 
-        # Append timestamp suffix if model id already exists? Use explicit output_model_id.
-        model_info = ctrl.promote_session_checkpoint(
-            name=promotable["name"],
-            output_model_id=output_model_id,
-            base_model=base_model,
-        )
-        full_model_name = model_info.get("name", f"accounts/{account_id}/models/{output_model_id}")
-        print(f"      Promoted -> {full_model_name} | state={model_info.get('state')} kind={model_info.get('kind')}")
-        result_summary["promoted_model"] = {
-            "name": full_model_name,
-            "state": model_info.get("state"),
-            "kind": model_info.get("kind"),
-        }
+            model_info = ctrl.promote_session_checkpoint(
+                name=promotable["name"],
+                output_model_id=output_model_id,
+                base_model=base_model,
+            )
+            full_model_name = model_info.get("name", full_model_name)
+            print(f"      Promoted -> {full_model_name} | state={model_info.get('state')} kind={model_info.get('kind')}")
+            result_summary["promoted_model"] = {
+                "name": full_model_name,
+                "state": model_info.get("state"),
+                "kind": model_info.get("kind"),
+            }
     finally:
         svc.close()
+
+    if test_sampler:
+        from infer_climb.train.sampler_client import FireworksSamplerLLMClient
+
+        print(f"[sampler] Testing 1 live sample from {result_summary['sampler_snapshot']} ({resolved_hf_tok})...")
+        with FireworksSamplerLLMClient(
+            result_summary["sampler_snapshot"],
+            api_key=api_key,
+            hf_tokenizer=resolved_hf_tok,
+            reasoning_effort="low",
+        ) as client:
+            resp = client.chat(
+                [
+                    {"role": "system", "content": "You are an inference-performance engineer."},
+                    {"role": "user", "content": "In one sentence, what is the noise-band rule for paired ABBA timing?"},
+                ],
+                temperature=0.0,
+                max_tokens=512,
+                seed=42,
+            )
+        print(
+            f"          Sampler reply ({resp.wall_s:.2f}s, prompt={resp.prompt_tokens}, comp={resp.completion_tokens}, "
+            f"reas={resp.reasoning_tokens}, finish={resp.finish_reason}): {resp.text[:240]!r}"
+        )
+        result_summary["sampler_check"] = {
+            "ok": True,
+            "finish_reason": resp.finish_reason,
+            "prompt_tokens": resp.prompt_tokens,
+            "completion_tokens": resp.completion_tokens,
+            "reasoning_tokens": resp.reasoning_tokens,
+            "wall_s": round(resp.wall_s, 2),
+            "reasoning_preview": resp.reasoning_content[:240],
+            "content_preview": resp.text[:240],
+        }
+
+    if skip_promote:
+        return result_summary
 
     # Wait until model is READY, then load onto serverless LoRA pool (SMI)
     print(f"[5/6] Loading {full_model_name} onto Fireworks serverless LoRA pool and testing inference...")
@@ -384,21 +577,29 @@ def run_smoke(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="5-step Fireworks Serverless Training API smoke test")
+    parser = argparse.ArgumentParser(description="Fireworks Serverless Training API multi-model smoke test")
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
+    parser.add_argument("--hf-tokenizer", default=None, help="HF tokenizer repo or family alias (auto-detected if omitted)")
     parser.add_argument("--output-model-id", default=f"infer-climb-smoke-{int(time.time())}")
     parser.add_argument("--steps", type=int, default=5)
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--ckpt-label", default=None, help="Checkpoint label for save_weights_for_sampler")
+    parser.add_argument("--skip-promote", action="store_true", help="Skip promote/deploy/download steps")
+    parser.add_argument("--test-sampler", action="store_true", help="Run 1 live sample from saved sampler snapshot")
     parser.add_argument("--cleanup-model", action="store_true", help="Delete the promoted smoke model after verifying download")
     args = parser.parse_args()
     summary = run_smoke(
         base_model=args.base_model,
+        hf_tokenizer=args.hf_tokenizer,
         output_model_id=args.output_model_id,
         steps=args.steps,
         rank=args.rank,
         lr=args.lr,
         cleanup_model=args.cleanup_model,
+        ckpt_label=args.ckpt_label,
+        skip_promote=args.skip_promote,
+        test_sampler=args.test_sampler,
     )
     print("\n=== SMOKE SUMMARY ===")
     print(json.dumps(summary, indent=2))

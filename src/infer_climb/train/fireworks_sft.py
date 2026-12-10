@@ -31,9 +31,10 @@ import numpy as np
 import fireworks.training.sdk as sdk
 from infer_climb.train.fireworks_smoke import (
     DEFAULT_BASE_MODEL,
-    DEFAULT_HF_TOKENIZER,
     SERVERLESS_TRAINING_URL,
-    load_glm_tokenizer,
+    detect_model_family,
+    load_chat_tokenizer,
+    resolve_hf_tokenizer,
 )
 
 
@@ -43,19 +44,23 @@ def encode_sft_record(
     eos_id: int,
     rec: dict[str, Any],
     *,
-    max_seq_tokens: int = 8192,
+    max_seq_tokens: int = 16384,
     reasoning_effort: str = "low",
+    template_kwargs: dict[str, Any] | None = None,
 ) -> tuple[sdk.Datum, int, int] | None:
     """Convert one SFT JSONL record into a next-token-shifted assistant-masked Datum."""
     msgs = rec["messages"]
     prompt_msgs = msgs[:-1]
-    prompt_str = tmpl.render(messages=prompt_msgs, add_generation_prompt=True, reasoning_effort=reasoning_effort)
-    full_str = tmpl.render(messages=msgs, add_generation_prompt=False, reasoning_effort=reasoning_effort)
+    kw = dict(template_kwargs) if template_kwargs is not None else {"reasoning_effort": reasoning_effort}
+    prompt_str = tmpl.render(messages=prompt_msgs, add_generation_prompt=True, **kw)
+    full_str = tmpl.render(messages=msgs, add_generation_prompt=False, **kw)
     if not full_str.startswith(prompt_str):
         return None
 
     prompt_ids = tok.encode(prompt_str, add_special_tokens=False).ids
-    full_ids = tok.encode(full_str, add_special_tokens=False).ids + [eos_id]
+    full_ids = tok.encode(full_str, add_special_tokens=False).ids
+    if not full_ids or full_ids[-1] != eos_id:
+        full_ids = full_ids + [eos_id]
     if len(full_ids) < 8 or len(full_ids) > max_seq_tokens:
         return None
     if full_ids[: len(prompt_ids)] != prompt_ids:
@@ -130,13 +135,13 @@ def main() -> None:
     parser.add_argument("--val", type=Path, default=Path("data/sft_v1/val.jsonl"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/sft_v1_glm53"))
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
-    parser.add_argument("--hf-tokenizer", default=DEFAULT_HF_TOKENIZER)
+    parser.add_argument("--hf-tokenizer", default=None, help="HF tokenizer repo or family alias (auto-detected if omitted)")
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--max-batch-size", type=int, default=48)
     parser.add_argument("--max-batch-tokens", type=int, default=96000)
-    parser.add_argument("--max-seq-tokens", type=int, default=8192)
+    parser.add_argument("--max-seq-tokens", type=int, default=16384)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--lr-min", type=float, default=1e-5)
     parser.add_argument("--weight-decay", type=float, default=0.01)
@@ -155,19 +160,35 @@ def main() -> None:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.out_dir / "train_log.jsonl"
 
-    print(f"[1/4] Loading tokenizer ({args.hf_tokenizer}) and encoding train/val datasets...")
-    tok, tmpl, eos_id = load_glm_tokenizer(args.hf_tokenizer)
+    resolved_hf_tok = resolve_hf_tokenizer(base_model=args.base_model, hf_tokenizer=args.hf_tokenizer)
+    family = detect_model_family(resolved_hf_tok)
+    print(f"[1/4] Loading tokenizer ({resolved_hf_tok}, family={family}) and encoding train/val datasets...")
+    tok, tmpl, eos_id, _stop_strings, _starts_in_think, template_kwargs = load_chat_tokenizer(resolved_hf_tok)
     train_items = []
     for ln in args.train.read_text().splitlines():
         if ln.strip():
-            enc = encode_sft_record(tok, tmpl, eos_id, json.loads(ln), max_seq_tokens=args.max_seq_tokens)
+            enc = encode_sft_record(
+                tok,
+                tmpl,
+                eos_id,
+                json.loads(ln),
+                max_seq_tokens=args.max_seq_tokens,
+                template_kwargs=template_kwargs,
+            )
             if enc is not None:
                 train_items.append(enc)
     val_items = []
     if args.val.exists():
         for ln in args.val.read_text().splitlines():
             if ln.strip():
-                enc = encode_sft_record(tok, tmpl, eos_id, json.loads(ln), max_seq_tokens=args.max_seq_tokens)
+                enc = encode_sft_record(
+                    tok,
+                    tmpl,
+                    eos_id,
+                    json.loads(ln),
+                    max_seq_tokens=args.max_seq_tokens,
+                    template_kwargs=template_kwargs,
+                )
                 if enc is not None:
                     val_items.append(enc)
     if not train_items:
@@ -196,6 +217,8 @@ def main() -> None:
     svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=SERVERLESS_TRAINING_URL)
     summary: dict[str, Any] = {
         "base_model": args.base_model,
+        "hf_tokenizer": resolved_hf_tok,
+        "family": family,
         "rank": args.rank,
         "alpha": args.alpha,
         "epochs": args.epochs,
