@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 datasets = ["datasets>=2.20"]
+modal = ["modal>=0.70"]
 
 [project.scripts]
 infer-climb = "infer_climb.cli:app"

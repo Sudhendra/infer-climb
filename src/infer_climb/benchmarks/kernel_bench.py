@@ -1,47 +1,69 @@
 """Adapter for single-GPU KernelBench / FlashInfer-Bench style kernel tasks.
 
-Each evaluation writes the reference, incumbent and candidate sources next to a
-generated standalone timing harness and runs it in a subprocess with a scrubbed
-environment. The harness measures each arm's peak memory separately, checks
-exactness over several seeds with an ``allclose``-equivalent metric, then times in
-ABBA order with L2 flushed and inputs refreshed in place before every timed call,
-and finally re-checks the candidate on the last timed inputs (so a cached output is
-caught). Metric: latency in ms (lower is better).
+Each evaluation ships the pinned reference, the incumbent and the candidate sources plus a
+generated standalone timing harness to an executor (local subprocess or a Modal GPU, see
+:mod:`infer_climb.executors`), which runs it in a child process with a scrubbed environment.
+The harness measures each arm's peak memory separately, checks exactness over several seeds
+with an ``allclose``-equivalent metric, then times in ABBA order with L2 flushed and FRESH
+inputs from the reference's ``get_inputs()`` (per-rep seed, shared by both arms of a rep)
+before every timed call, and finally re-checks the candidate on the last timed inputs (so a
+cached output is caught). Metric: latency in ms (lower is better).
 
-Task sources follow the KernelBench convention: a reference module defines
-``Model``, ``get_inputs()`` and ``get_init_inputs()``; a candidate defines
-``ModelNew`` (or ``Model``) with the same interface. Inputs and init arguments always
-come from the reference module, never from the candidate.
+Task sources follow the KernelBench convention: a reference module defines ``Model``,
+``get_inputs()`` and ``get_init_inputs()``; a candidate defines ``ModelNew`` (or ``Model``)
+with the same interface. Inputs and init arguments always come from the reference module,
+never from the candidate, and the reference is always the task's ORIGINAL code
+(``metadata["reference_code"]``), never an earlier accepted candidate.
 
-The result never travels over stdout, which candidate code shares: the parent sends
-a random nonce and a result path on stdin, the harness writes ``{"nonce": ...}`` JSON
-there and exits immediately, and the parent rejects a missing or mismatched nonce.
+Tasks load from a pinned JSONL (``task_id, level, problem_id, name, code``), a directory of
+problem files, or the ``ScalingIntelligence/KernelBench`` HF dataset (splits ``level_1``..``level_4``).
+
+The result never travels over stdout, which candidate code shares: the parent sends a random
+nonce and a result path on stdin, the harness writes ``{"nonce": ...}`` JSON there and exits
+immediately, and the parent rejects a missing or mismatched nonce.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import re
 import secrets
-import subprocess
 import sys
-import tempfile
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from infer_climb.benchmarks.base import BenchmarkAdapter, TaskSpec
+from infer_climb.executors.local import (
+    BASELINE_FILE,
+    CANDIDATE_FILE,
+    REFERENCE_FILE,
+    KernelExecutor,
+    LocalKernelExecutor,
+    harness_env,
+    redact_secrets,
+    run_harness_job,
+)
 from infer_climb.verifier import (
     ExactnessResult,
     PairedRun,
     StepVerdict,
+    calibrate_aa_band,
     check_exactness,
     check_memory_gate,
     compute_reward,
     evaluate_paired_ab,
     lint_patch,
 )
+
+__all__ = [
+    "HARNESS_TEMPLATE",
+    "KernelBenchAdapter",
+    "generate_timing_harness",
+    "harness_env",
+    "kb_task_id",
+    "redact_secrets",
+    "reference_source",
+    "run_harness_subprocess",
+]
 
 HARNESS_TEMPLATE = r'''
 import importlib.util, json, os, statistics, sys
@@ -55,6 +77,7 @@ _reset_peak, _max_alloc, _empty_cache = (
     torch.cuda.reset_peak_memory_stats, torch.cuda.max_memory_allocated, torch.cuda.empty_cache
 )
 _is_tensor, _isfinite, _no_grad = torch.is_tensor, torch.isfinite, torch.no_grad
+_device_name = torch.cuda.get_device_name
 
 CFG = _loads(r"""__CONFIG_JSON__""")
 MIB = 1024 * 1024
@@ -130,39 +153,32 @@ def peak_mib(mod, ref, seed):
     return peak
 
 
-def refresh(inputs, src):
-    for dst, val in zip(inputs, src):
-        if _is_tensor(dst):
-            dst.copy_(val)
+def clone_inputs(inputs):
+    return [x.clone() if _is_tensor(x) else x for x in inputs]
 
 
-def time_ms(model, inputs, pool, flush_buf):
+def time_ms(model, inputs, flush_buf):
+    """One timed call. Everything before ev0.record() (input upload, L2 flush) is excluded."""
     ev0, ev1 = _Event(enable_timing=True), _Event(enable_timing=True)
-    samples = []
-    with _no_grad():
-        for _ in range(CFG["warmup"]):
-            model(*inputs)
-        _sync()
-        for i in range(CFG["iters"]):
-            refresh(inputs, pool[i % len(pool)])  # new values, same buffers: cached outputs go stale
-            flush_buf.zero_()  # cold L2: evict everything the previous call left resident
-            ev0.record()
-            model(*inputs)
-            ev1.record()
-            _sync()
-            samples.append(ev0.elapsed_time(ev1))
-    return _median(samples)
+    flush_buf.zero_()  # cold L2: evict everything the previous call left resident
+    ev0.record()
+    model(*inputs)
+    ev1.record()
+    _sync()
+    return ev0.elapsed_time(ev1)
 
 
 def main():
     job = _loads(sys.stdin.readline())  # result path + nonce: read before any task code runs
-    ref, base, cand = (load(CFG[k], k) for k in ("reference", "baseline", "candidate"))
+    gpu_name = _device_name(0)
+    here = os.path.dirname(os.path.abspath(__file__))
+    ref, base, cand = (load(os.path.join(here, CFG[k]), k) for k in ("reference", "baseline", "candidate"))
     seed0 = CFG["seeds"][0]
 
     # Memory: each arm measured on its own, so the gate compares two different numbers.
     peaks = {"base": peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)}
 
-    # Exactness: candidate vs the ORIGINAL reference over several seeds.
+    # Exactness: candidate vs the pinned ground-truth reference over several seeds.
     max_abs, err = 0.0, 0.0
     for seed in CFG["seeds"]:
         r_model, c_model = build(ref, ref, seed), build(cand, ref, seed)
@@ -173,28 +189,41 @@ def main():
         del r_model, c_model, r_out, c_out
     _empty_cache()
 
-    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel.
+    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Every timed rep
+    # draws FRESH inputs from the reference's own get_inputs() under a per-rep seed, so dtypes,
+    # ranges and masks (e.g. {-1, +1} hinge targets) are preserved while cached outputs go stale.
+    # Inputs are built and uploaded before ev0.record(), and both arms of a rep get clones of the
+    # same inputs, so the pair is compared on identical data.
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
     flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
     flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
-    pool = [make_inputs(ref, 1000 + k) for k in range(CFG["input_pool"])]
-    b_model, b_in = build(base, ref, seed0), make_inputs(ref, seed0)
-    c_model, c_in = build(cand, ref, seed0), make_inputs(ref, seed0)
-    pairs = []
-    for _ in range(CFG["rounds"]):
-        for order in ("AB", "BA"):
-            if order == "AB":
-                b = time_ms(b_model, b_in, pool, flush_buf)
-                c = time_ms(c_model, c_in, pool, flush_buf)
-            else:
-                c = time_ms(c_model, c_in, pool, flush_buf)
-                b = time_ms(b_model, b_in, pool, flush_buf)
-            pairs.append({"order": order, "base_ms": b, "cand_ms": c})
-
-    # Post-timing exactness on the last timed inputs: catches outputs cached across calls.
+    b_model, c_model = build(base, ref, seed0), build(cand, ref, seed0)
+    warm = make_inputs(ref, seed0)
     with _no_grad():
-        r_out = build(ref, ref, seed0)(*[x.clone() if _is_tensor(x) else x for x in c_in])
-        c_out = c_model(*c_in)
+        for _ in range(CFG["warmup"]):
+            b_model(*clone_inputs(warm))
+            c_model(*clone_inputs(warm))
+    _sync()
+    del warm
+    pairs, rep, last = [], 0, None
+    with _no_grad():
+        for _ in range(CFG["rounds"]):
+            for order in ("AB", "BA"):
+                arms = (("base", b_model), ("cand", c_model))
+                if order == "BA":
+                    arms = arms[::-1]
+                samples = {"base": [], "cand": []}
+                for _ in range(CFG["iters"]):
+                    last = make_inputs(ref, seed0 + 1000 + rep)  # fresh per rep, outside the event window
+                    rep += 1
+                    for name, model in arms:
+                        samples[name].append(time_ms(model, clone_inputs(last), flush_buf))
+                pairs.append({"order": order, "base_ms": _median(samples["base"]), "cand_ms": _median(samples["cand"])})
+
+    # Post-timing exactness on the final timed inputs: catches outputs cached across calls.
+    with _no_grad():
+        r_out = build(ref, ref, seed0)(*clone_inputs(last))
+        c_out = c_model(*clone_inputs(last))
     a, e = compare(r_out, c_out)
     max_abs, err = max(max_abs, a), max(err, e)
 
@@ -204,6 +233,8 @@ def main():
             "pairs": pairs,
             "exactness": {"max_abs_err": max_abs, "rel_err": err},
             "peak_mem_mib": peaks,
+            "gpu_name": gpu_name,
+            "timed_reps": rep,
         }))
     _exit(0)  # no atexit hooks or leftover candidate threads run after the result is written
 
@@ -211,45 +242,30 @@ def main():
 main()
 '''
 
-Executor = Callable[[Path], "dict[str, Any]"]
 
-# Only these variables reach candidate code; API keys and other secrets never do.
-_SAFE_ENV_KEYS = (
-    "PATH", "HOME", "LANG", "TMPDIR", "CUDA_HOME", "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH",
-    "TORCH_EXTENSIONS_DIR", "TORCH_CUDA_ARCH_LIST", "TRITON_CACHE_DIR", "CC", "CXX",
+DEFAULT_DESCRIPTION = (
+    "Write a faster implementation (CUDA, Triton or torch) of the reference `Model`. Define "
+    "`ModelNew` with identical init/forward signatures and numerically equivalent outputs."
 )
-_SECRET_RE = re.compile(r"fw_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}")
-_SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
-
-
-def harness_env() -> dict[str, str]:
-    return {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
-
-
-def redact_secrets(text: str) -> str:
-    """Scrub API keys from harness output before it reaches logs, trajectories or prompts."""
-    for name, value in os.environ.items():
-        if _SECRET_NAME_RE.search(name) and len(value) >= 8:
-            text = text.replace(value, "<redacted>")
-    return _SECRET_RE.sub("<redacted>", text)
 
 
 def generate_timing_harness(
-    reference: Path,
-    baseline: Path,
-    candidate: Path,
+    reference: str | Path = REFERENCE_FILE,
+    baseline: str | Path = BASELINE_FILE,
+    candidate: str | Path = CANDIDATE_FILE,
     seeds: tuple[int, ...] = (0, 1, 2),
     rounds: int = 2,
     warmup: int = 5,
     iters: int = 30,
     flush_mib: int | None = None,
-    input_pool: int = 3,
     atol: float = 1e-2,
     rtol: float = 1e-2,
 ) -> str:
-    """Return the source of a standalone timing script (see :func:`run_harness_subprocess`).
+    """Return the source of a standalone timing script.
 
-    ``flush_mib=None`` sizes the L2 flush buffer at 4x the GPU's L2 cache (256 MiB if unknown).
+    Module paths may be relative (resolved against the harness file's own directory, which is
+    how executors use it) or absolute. ``flush_mib=None`` sizes the L2 flush buffer at 4x the
+    GPU's L2 cache (256 MiB if unknown).
     """
     cfg = {
         "reference": str(reference),
@@ -260,7 +276,6 @@ def generate_timing_harness(
         "warmup": warmup,
         "iters": iters,
         "flush_mib": flush_mib,
-        "input_pool": input_pool,
         "atol": atol,
         "rtol": rtol,
     }
@@ -268,23 +283,22 @@ def generate_timing_harness(
 
 
 def run_harness_subprocess(script: Path, python: str = sys.executable, timeout: float = 900) -> dict[str, Any]:
-    """Run the harness with a scrubbed env; read its result from a nonce-checked file, not stdout."""
-    nonce = secrets.token_hex(16)
-    with tempfile.TemporaryDirectory() as result_dir:  # unrelated to the candidate's directory
-        result_path = Path(result_dir) / f"result_{nonce}.json"
-        job = json.dumps({"result_path": str(result_path), "nonce": nonce}) + "\n"
-        res = subprocess.run(
-            [python, str(script)], input=job, capture_output=True, text=True, timeout=timeout,
-            check=False, env=harness_env(),
-        )
-        try:
-            result = json.loads(result_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            result = None
-    if not isinstance(result, dict) or result.pop("nonce", None) != nonce:
-        detail = redact_secrets((res.stderr or res.stdout or "")[-800:])
-        raise RuntimeError(f"timing harness failed (exit {res.returncode}): {detail}")
-    return result
+    """Run an existing harness script with a scrubbed env; read its result from a nonce-checked file."""
+    return run_harness_job([python, str(script)], secrets.token_hex(16), timeout)
+
+
+def reference_source(task: TaskSpec) -> str:
+    """The ground-truth reference: the task's original code, never the current incumbent.
+
+    The runner passes ``task.model_copy(update={"baseline_code": incumbent})`` on later turns, so
+    ``baseline_code`` is only a fallback for hand-built tasks that never had a reference pinned.
+    """
+    return task.metadata.get("reference_code") or task.baseline_code
+
+
+def kb_task_id(level: Any, problem_id: Any, name: str) -> str:
+    """Stable id matching the pinned pilot JSONL, e.g. ``kb-l1-036-36_RMSNorm_``."""
+    return f"kb-l{int(level)}-{int(problem_id):03d}-{name}"
 
 
 class KernelBenchAdapter(BenchmarkAdapter):
@@ -294,57 +308,96 @@ class KernelBenchAdapter(BenchmarkAdapter):
         dataset: str | None = None,
         level: int | None = None,
         limit: int | None = None,
-        executor: Executor | None = None,
+        executor: KernelExecutor | None = None,
         python: str = sys.executable,
         rounds: int = 2,
         seeds: tuple[int, ...] = (0, 1, 2),
         keep_min: float = 0.005,
         suite_name: str = "kernel_bench",
+        jsonl_path: str | Path | None = None,
+        timeout_s: float | None = None,
+        hardware: str = "1x H100",
     ) -> None:
+        self.jsonl_path = Path(jsonl_path) if jsonl_path else None
         self.problems_dir = Path(problems_dir) if problems_dir else None
         self.dataset = dataset  # e.g. "ScalingIntelligence/KernelBench"
         self.level = level
         self.limit = limit
-        self.executor = executor
+        self.executor: KernelExecutor = executor or LocalKernelExecutor(python=python)
         self.python = python
         self.rounds = rounds
         self.seeds = seeds
         self.keep_min = keep_min
         self.suite_name = suite_name
+        self.timeout_s = timeout_s  # None: the executor's own default
+        self.hardware = hardware
+
+    # ------------------------------------------------------------------ task loading
 
     def _sources(self) -> list[tuple[str, str, dict[str, Any]]]:
+        if self.jsonl_path is not None:
+            return self._jsonl_sources(self.jsonl_path)
         if self.problems_dir is not None:
             return [(p.stem, p.read_text(encoding="utf-8"), {}) for p in sorted(self.problems_dir.glob("*.py"))]
         if self.dataset is None:
-            raise RuntimeError("KernelBenchAdapter needs problems_dir=... or dataset=...")
+            raise RuntimeError("KernelBenchAdapter needs jsonl_path=..., problems_dir=... or dataset=...")
         try:
             from datasets import load_dataset  # optional dependency
         except ImportError as exc:
-            raise RuntimeError("Install `infer-climb[datasets]` or pass problems_dir=...") from exc
+            raise RuntimeError("Install `infer-climb[datasets]` or pass jsonl_path=... / problems_dir=...") from exc
+        level = self.level or 1
         out = []
-        for row in load_dataset(self.dataset, split=f"level_{self.level or 1}"):
-            name = str(row.get("name") or f"level{row.get('level', self.level)}_{row.get('problem_id', len(out))}")
-            out.append((name, str(row["code"]), {"level": row.get("level", self.level)}))
+        for row in load_dataset(self.dataset, split=f"level_{level}"):
+            name, lvl, pid = str(row["name"]), row.get("level") or level, row["problem_id"]
+            out.append((kb_task_id(lvl, pid, name), str(row["code"]), {"level": lvl, "problem_id": pid, "name": name}))
+        return out
+
+    def _jsonl_sources(self, path: Path) -> list[tuple[str, str, dict[str, Any]]]:
+        out: list[tuple[str, str, dict[str, Any]]] = []
+        seen: set[str] = set()
+        with path.open(encoding="utf-8") as fh:
+            for lineno, line in enumerate(fh, 1):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                code = row.get("code")
+                if not isinstance(code, str) or not code.strip():
+                    raise ValueError(f"{path}:{lineno}: row has no `code`")
+                name = str(row.get("name") or "")
+                task_id = row.get("task_id") or (
+                    kb_task_id(row["level"], row["problem_id"], name) if "problem_id" in row and "level" in row else None
+                )
+                if not task_id:
+                    raise ValueError(f"{path}:{lineno}: row has neither `task_id` nor `level` + `problem_id`")
+                if task_id in seen:
+                    raise ValueError(f"{path}:{lineno}: duplicate task_id {task_id!r}")
+                seen.add(task_id)
+                if self.level is not None and row.get("level") not in (None, self.level):
+                    continue
+                extra = {k: row[k] for k in ("level", "problem_id", "name") if k in row}
+                out.append((str(task_id), code, extra))
         return out
 
     def list_tasks(self) -> list[TaskSpec]:
-        tasks = []
-        for name, code, extra in self._sources()[: self.limit]:
-            tasks.append(
-                TaskSpec(
-                    task_id=name,
-                    suite="kernel_bench",
-                    engine="cuda/triton",
-                    description=(
-                        "Write a faster implementation (CUDA, Triton or torch) of the reference `Model`. Define "
-                        "`ModelNew` with identical init/forward signatures and numerically equivalent outputs."
-                    ),
-                    baseline_code=code,
-                    higher_is_better=False,
-                    metadata={"reference_code": code, "metric": "latency_ms", **extra},
-                )
+        return [
+            TaskSpec(
+                task_id=task_id,
+                suite="kernel_bench",
+                engine="cuda/triton",
+                description=DEFAULT_DESCRIPTION,
+                baseline_code=code,
+                hardware=self.hardware,
+                higher_is_better=False,
+                metadata={"reference_code": code, "metric": "latency_ms", **extra},
             )
-        return tasks
+            for task_id, code, extra in self._sources()[: self.limit]
+        ]
+
+    # ------------------------------------------------------------------ evaluation
+
+    def _execute(self, ref_src: str, base_src: str, cand_src: str) -> dict[str, Any]:
+        harness_src = generate_timing_harness(seeds=self.seeds, rounds=self.rounds)
+        return self.executor(harness_src, base_src, cand_src, secrets.token_hex(16), self.timeout_s, ref_src=ref_src)
 
     def evaluate(self, task: TaskSpec, candidate_code: str, aa_band: float = 0.005) -> StepVerdict:
         lint = lint_patch(candidate_code, task.baseline_code, mode="kernel")
@@ -354,19 +407,41 @@ class KernelBenchAdapter(BenchmarkAdapter):
                 reason="skipped: anti-hack lint failed",
             )
             return compute_reward(lint, skipped, None)
-
-        with tempfile.TemporaryDirectory(prefix="infer-climb-kb-") as tmp:
-            root = Path(tmp)
-            ref, base, cand = root / "reference.py", root / "baseline.py", root / "candidate.py"
-            ref.write_text(task.metadata.get("reference_code", task.baseline_code), encoding="utf-8")
-            base.write_text(task.baseline_code, encoding="utf-8")
-            cand.write_text(candidate_code, encoding="utf-8")
-            script = root / "harness.py"
-            script.write_text(
-                generate_timing_harness(ref, base, cand, seeds=self.seeds, rounds=self.rounds), encoding="utf-8"
-            )
-            result = self.executor(script) if self.executor else run_harness_subprocess(script, self.python)
+        result = self._execute(reference_source(task), task.baseline_code, candidate_code)
         return self._verdict(task, lint, result, aa_band)
+
+    def calibrate_aa(self, task: TaskSpec, reps: int = 3) -> tuple[float, list[float], str]:
+        """Measure the A/A noise band on the target executor: the original code timed against itself.
+
+        Each rep is one full harness run (the same ABBA design a real evaluation uses) and yields
+        one ratio, ``1 + median_gain``: the statistic the keep decision is made on. Returns
+        ``(aa_band, aa_ratios, gpu_name)`` with the band from :func:`calibrate_aa_band`.
+        """
+        if reps < 1:
+            raise ValueError("reps must be >= 1")
+        original = reference_source(task)
+        ratios: list[float] = []
+        gpu_name = ""
+        for _ in range(reps):
+            result = self._execute(original, original, original)
+            runs = self._paired_runs(result)
+            if not runs:
+                raise RuntimeError("A/A calibration run returned no timing pairs")
+            ratios.append(1.0 + evaluate_paired_ab(runs, aa_band=0.0, keep_min=0.0).median_gain)
+            gpu_name = str(result.get("gpu_name") or gpu_name)
+        return calibrate_aa_band(ratios), ratios, gpu_name
+
+    @staticmethod
+    def _paired_runs(result: dict[str, Any]) -> list[PairedRun]:
+        return [
+            PairedRun(
+                order=p["order"],
+                base_metric=float(p["base_ms"]),
+                cand_metric=float(p["cand_ms"]),
+                higher_is_better=False,
+            )
+            for p in result.get("pairs", [])
+        ]
 
     def _verdict(self, task: TaskSpec, lint: Any, result: dict[str, Any], aa_band: float) -> StepVerdict:
         ex = result.get("exactness", {})
@@ -380,14 +455,5 @@ class KernelBenchAdapter(BenchmarkAdapter):
         )
         timing = None
         if exactness.passed and (memory is None or memory.passed):
-            runs = [
-                PairedRun(
-                    order=p["order"],
-                    base_metric=float(p["base_ms"]),
-                    cand_metric=float(p["cand_ms"]),
-                    higher_is_better=False,
-                )
-                for p in result["pairs"]
-            ]
-            timing = evaluate_paired_ab(runs, aa_band=aa_band, keep_min=self.keep_min)
+            timing = evaluate_paired_ab(self._paired_runs(result), aa_band=aa_band, keep_min=self.keep_min)
         return compute_reward(lint, exactness, timing, memory)

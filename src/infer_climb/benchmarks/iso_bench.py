@@ -41,10 +41,18 @@ MeasureFn = Callable[[Path, Path, TaskSpec, str], "tuple[float, float]"]
 ExactnessFn = Callable[[Path, Path, TaskSpec], "dict[str, float | None]"]
 MemoryFn = Callable[[Path, Path, TaskSpec], "tuple[dict[str, float], dict[str, float], float | None]"]
 
-# Candidate field names tried in order, since dataset releases differ in naming.
+# Candidate field names tried in order, since dataset releases differ in naming. The released
+# Lossfunk/ISO-Bench schema has: commit_hash, commit_subject, commit_message, perf_command,
+# lm_eval_command, affected_paths, models, hardware, pr_url, repo (and no base-commit column:
+# the task starts from the parent of the optimizing commit, ``f"{commit_hash}^"``).
 _ID_KEYS = ("task_id", "commit_hash", "commit", "id", "instance_id")
-_DESC_KEYS = ("task_description", "problem_statement", "prompt", "commit_message", "description")
+_DESC_KEYS = ("task_description", "problem_statement", "prompt", "description")
 _BASE_KEYS = ("base_commit", "parent_commit", "parent_hash", "base_sha")
+_COMMIT_KEYS = ("commit_hash", "commit")
+_ISO_FIELDS = (
+    "commit_hash", "commit_subject", "commit_message", "perf_command", "lm_eval_command",
+    "affected_paths", "models", "hardware", "pr_url", "repo",
+)
 
 
 def _first(row: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
@@ -52,6 +60,32 @@ def _first(row: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> A
         if row.get(k):
             return row[k]
     return default
+
+
+def _base_commit(row: dict[str, Any]) -> str | None:
+    """Explicit base column if present, else the parent of the optimizing commit."""
+    base = _first(row, _BASE_KEYS)
+    if base:
+        return str(base)
+    commit = _first(row, _COMMIT_KEYS)
+    return f"{commit}^" if commit else None
+
+
+def _description(row: dict[str, Any]) -> str:
+    explicit = _first(row, _DESC_KEYS)
+    if explicit:
+        return str(explicit)
+    subject = str(row.get("commit_subject") or "").strip()
+    message = str(row.get("commit_message") or "").strip()
+    if subject and message and not message.startswith(subject):
+        return f"{subject}\n\n{message}"
+    return message or subject
+
+
+def _hardware(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(v) for v in value if v) or "1x H100"
+    return str(value or "1x H100")
 
 
 def _as_bool(value: Any, default: bool = True) -> bool:
@@ -151,10 +185,10 @@ class IsoBenchAdapter(BenchmarkAdapter):
             rows = rows[: self.limit]
         tasks = []
         for i, row in enumerate(rows):
-            base = _first(row, _BASE_KEYS)
+            base = _base_commit(row)
             if base is None:
                 raise ValueError(
-                    f"ISO-Bench row {i} has no base commit (tried {', '.join(_BASE_KEYS)}); "
+                    f"ISO-Bench row {i} has no base commit (tried {', '.join(_BASE_KEYS + _COMMIT_KEYS)}); "
                     "every evaluation of it would fail"
                 )
             tasks.append(
@@ -162,14 +196,15 @@ class IsoBenchAdapter(BenchmarkAdapter):
                     task_id=str(_first(row, _ID_KEYS, f"{self.engine}-{i}")),
                     suite="iso_bench",
                     engine=self.engine,
-                    description=str(_first(row, _DESC_KEYS, "")),
+                    description=_description(row),
                     baseline_code="",  # cumulative diff of the incumbent; empty = stock code
-                    hardware=str(row.get("hardware") or "1x H100"),
+                    hardware=_hardware(row.get("hardware")),
                     higher_is_better=_as_bool(row.get("higher_is_better")),
                     metadata={
                         "candidate_format": "diff",
                         "base_commit": base,
                         "repo_path": str(self.repo_path) if self.repo_path else row.get("repo_path"),
+                        **{k: row[k] for k in _ISO_FIELDS if row.get(k) is not None},
                         "raw": {k: v for k, v in row.items() if isinstance(v, (str, int, float, bool))},
                     },
                 )

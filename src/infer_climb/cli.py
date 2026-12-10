@@ -1,15 +1,16 @@
-"""Typer CLI: ``infer-climb verify | lxe-search | trap-eval | compare-arms | run``."""
+"""Typer CLI: ``infer-climb verify | lxe-search | trap-eval | compare-arms | run | calibrate-aa``."""
 
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
 
 import typer
 
 from infer_climb import __version__
-from infer_climb.benchmarks.base import BenchmarkAdapter, MockBenchmarkAdapter
+from infer_climb.benchmarks.base import BenchmarkAdapter, MockBenchmarkAdapter, TaskSpec
 from infer_climb.benchmarks.trap_eval import (
     TRAP_ARMS,
     TrapEvalReport,
@@ -242,7 +243,31 @@ def compare_arms_cmd(
     _emit(comparison)
 
 
-def _make_adapter(suite: str, data: Optional[Path]) -> BenchmarkAdapter:
+EXECUTORS = ("local", "modal")
+
+
+def _make_executor(executor: str, gpu: str, timeout_s: Optional[int]) -> Any:
+    """A context-managed kernel executor; Modal keeps one app session open for the whole command."""
+    if executor == "local":
+        from infer_climb.executors import LocalKernelExecutor
+
+        return LocalKernelExecutor(timeout_s=float(timeout_s or 900))
+    if executor == "modal":
+        try:
+            from infer_climb.executors.modal_runner import DEFAULT_TIMEOUT_S, ModalKernelExecutor
+        except ImportError as exc:
+            typer.echo("the Modal executor needs `pip install 'infer-climb[modal]'` and `modal setup`", err=True)
+            raise typer.Exit(2) from exc
+        try:
+            return ModalKernelExecutor(gpu=gpu, timeout_s=timeout_s or DEFAULT_TIMEOUT_S)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc), param_hint="--gpu") from exc
+    raise typer.BadParameter(f"must be one of {', '.join(EXECUTORS)}", param_hint="--executor")
+
+
+def _make_adapter(
+    suite: str, data: Optional[Path], executor: Any = None, hardware: Optional[str] = None
+) -> BenchmarkAdapter:
     if suite == "mock":
         return MockBenchmarkAdapter()
     if suite == "iso_bench":
@@ -256,8 +281,45 @@ def _make_adapter(suite: str, data: Optional[Path]) -> BenchmarkAdapter:
     if suite == "kernel_bench":
         from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter
 
-        return KernelBenchAdapter(problems_dir=data, dataset=None if data else "ScalingIntelligence/KernelBench")
+        source: dict[str, Any]
+        if data is None:
+            source = {"dataset": "ScalingIntelligence/KernelBench"}
+        elif data.suffix == ".jsonl":
+            source = {"jsonl_path": data}
+        else:
+            source = {"problems_dir": data}
+        return KernelBenchAdapter(executor=executor, hardware=hardware or "1x H100", **source)
     raise typer.BadParameter("must be mock, iso_bench or kernel_bench", param_hint="--suite")
+
+
+def _select_tasks(adapter: BenchmarkAdapter, task_id: Optional[str], limit: Optional[int]) -> list[TaskSpec]:
+    tasks = [t for t in adapter.list_tasks() if task_id is None or t.task_id == task_id]
+    if limit is not None:
+        tasks = tasks[:limit]
+    if not tasks:
+        typer.echo("no matching tasks", err=True)
+        raise typer.Exit(2)
+    return tasks
+
+
+def _check_executor_suite(suite: str, executor: str) -> None:
+    if executor not in EXECUTORS:
+        raise typer.BadParameter(f"must be one of {', '.join(EXECUTORS)}", param_hint="--executor")
+    if executor != "local" and suite != "kernel_bench":
+        raise typer.BadParameter("only kernel_bench runs on a remote executor", param_hint="--executor")
+
+
+def _hardware_label(executor: str, gpu: str) -> Optional[str]:
+    return f"1x {gpu.upper()} (Modal)" if executor == "modal" else None
+
+
+def _calibrate(adapter: Any, task: TaskSpec, reps: int) -> float:
+    band, ratios, gpu_name = adapter.calibrate_aa(task, reps=reps)
+    typer.echo(
+        f"{task.task_id} A/A gpu={gpu_name or '?'} ratios=[{', '.join(f'{r:.4f}' for r in ratios)}] "
+        f"aa_band={band:.4f}"
+    )
+    return band
 
 
 @app.command()
@@ -271,25 +333,33 @@ def run(
         DEFAULT_BASE_URL, help="OpenAI-compatible base URL (accounts/fireworks/* models default to Fireworks)."
     ),
     api_key: Optional[str] = typer.Option(None, help="API key (default: by host, FIREWORKS_API_KEY / OPENAI_API_KEY)."),
-    aa_band: float = typer.Option(0.005, help="A/A noise band."),
+    aa_band: float = typer.Option(0.005, help="A/A noise band (replaced per task by --calibrate-aa)."),
     max_tokens: int = typer.Option(DEFAULT_MAX_TOKENS, help="Max completion tokens per call."),
     temperature: float = typer.Option(0.0, help="Sampling temperature."),
     seed: Optional[int] = typer.Option(None, help="Sampling seed."),
-    task_id: Optional[str] = typer.Option(None, help="Run only this task id."),
+    task_id: Optional[str] = typer.Option(None, help="Run only this task id (fast smoke tests)."),
     use_lxe_kb: bool = typer.Option(False, "--use-lxe-kb", help="Give the model the lxe knowledge-base tool."),
     lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout (else the live API is used)."),
-    data: Optional[Path] = typer.Option(None, help="KernelBench problems dir (else the HF dataset)."),
+    data: Optional[Path] = typer.Option(
+        None, help="KernelBench pinned *.jsonl (e.g. benchmarks/kernelbench_pilot_20.jsonl) or problems dir (else HF)."
+    ),
     limit: Optional[int] = typer.Option(None, help="Run at most this many tasks."),
+    executor: str = typer.Option("local", help="Where kernel harnesses run: local | modal."),
+    gpu: str = typer.Option("L4", help="Modal GPU: L4 | T4 | A10G | L40S | A100."),
+    harness_timeout: Optional[int] = typer.Option(None, help="Per-evaluation harness timeout in seconds."),
+    calibrate_aa: bool = typer.Option(
+        False, "--calibrate-aa", help="Measure each task's A/A band on the target GPU before hill-climbing."
+    ),
+    aa_reps: int = typer.Option(3, min=1, help="A/A harness runs per task for --calibrate-aa."),
 ) -> None:
     """Run multi-turn hill-climbing episodes and append trajectories to --out."""
     _check_arm(arm)
-    adapter = _make_adapter(suite, data)
-    tasks = [t for t in adapter.list_tasks() if task_id is None or t.task_id == task_id]
-    if limit is not None:
-        tasks = tasks[:limit]
-    if not tasks:
-        typer.echo("no matching tasks", err=True)
-        raise typer.Exit(2)
+    _check_executor_suite(suite, executor)
+    if calibrate_aa and suite != "kernel_bench":
+        raise typer.BadParameter("A/A calibration needs a GPU suite (kernel_bench)", param_hint="--calibrate-aa")
+    ex = _make_executor(executor, gpu, harness_timeout) if suite == "kernel_bench" else None
+    adapter = _make_adapter(suite, data, ex, _hardware_label(executor, gpu))
+    tasks = _select_tasks(adapter, task_id, limit)
     llm = _make_llm(model, base_url, api_key)
     kb = LxeKnowledgeBase(local_repo=lxe_repo) if use_lxe_kb else None
     cfg = HillClimbConfig(
@@ -303,19 +373,57 @@ def run(
     )
     logger = TrajectoryLogger(out)
     kb_errors = 0
-    for task in tasks:
-        res = run_hill_climb(task, adapter, llm, cfg, kb=kb, logger=logger)
-        s = res["summary"]
-        kb_errors += s["kb_errors"]
-        typer.echo(
-            f"{task.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
-            f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
-            f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']}"
-        )
+    with ExitStack() as stack:
+        if ex is not None:
+            stack.enter_context(ex)  # one executor session (e.g. one Modal app) for every task
+        for task in tasks:
+            task_cfg = cfg
+            if calibrate_aa:
+                task_cfg = cfg.model_copy(update={"aa_band": _calibrate(adapter, task, aa_reps)})
+            res = run_hill_climb(task, adapter, llm, task_cfg, kb=kb, logger=logger)
+            s = res["summary"]
+            kb_errors += s["kb_errors"]
+            typer.echo(
+                f"{task.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
+                f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
+                f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']} aa_band={task_cfg.aa_band:.4f}"
+            )
     typer.echo(f"trajectories -> {out}")
     if kb_errors:
         typer.echo(f"FAIL: {kb_errors} turns had KB lookup errors; see kb_error in {out}.", err=True)
         raise typer.Exit(KB_ERROR_EXIT)
+
+
+@app.command("calibrate-aa")
+def calibrate_aa_cmd(
+    data: Optional[Path] = typer.Option(
+        None, help="KernelBench pinned *.jsonl or problems dir (else the HF dataset)."
+    ),
+    task_id: Optional[str] = typer.Option(None, help="Task to calibrate (default: the first task)."),
+    limit: Optional[int] = typer.Option(None, help="Calibrate at most this many tasks (ignored with --task-id)."),
+    executor: str = typer.Option("modal", help="Where the harness runs: local | modal."),
+    gpu: str = typer.Option("L4", help="Modal GPU: L4 | T4 | A10G | L40S | A100."),
+    reps: int = typer.Option(3, min=1, help="A/A harness runs per task."),
+    harness_timeout: Optional[int] = typer.Option(None, help="Per-run harness timeout in seconds."),
+    json_out: bool = typer.Option(False, "--json", help="Print results as JSON."),
+) -> None:
+    """Measure the A/A noise band (original code vs itself) on the target GPU."""
+    _check_executor_suite("kernel_bench", executor)
+    ex = _make_executor(executor, gpu, harness_timeout)
+    adapter = _make_adapter("kernel_bench", data, ex, _hardware_label(executor, gpu))
+    tasks = _select_tasks(adapter, task_id, limit if task_id is None and limit is not None else 1)
+    results = []
+    with ex:
+        for task in tasks:
+            band, ratios, gpu_name = adapter.calibrate_aa(task, reps=reps)  # type: ignore[attr-defined]
+            results.append({"task_id": task.task_id, "gpu_name": gpu_name, "aa_ratios": ratios, "aa_band": band})
+            if not json_out:
+                typer.echo(
+                    f"{task.task_id} gpu_name={gpu_name or '?'} "
+                    f"aa_ratios=[{', '.join(f'{r:.4f}' for r in ratios)}] aa_band={band:.4f}"
+                )
+    if json_out:
+        _emit(results)
 
 
 if __name__ == "__main__":

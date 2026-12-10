@@ -525,9 +525,9 @@ def test_kernel_bench_harness_and_adapter_with_injected_executor(tmp_path: Path)
     compile(script, "harness.py", "exec")
     assert "flush_buf.zero_()" in script and '("AB", "BA")' in script and "for seed in CFG" in script
     # Integrity guards: trusted refs saved before task imports, inputs from the reference only,
-    # in-place input refresh, post-timing exactness, per-arm memory, nonce'd result file.
+    # fresh per-rep inputs, post-timing exactness, per-arm memory, nonce'd result file.
     assert script.index("_median, _dumps") < script.index("ref, base, cand = (load(")
-    assert "refresh(inputs, pool[" in script and "Post-timing exactness" in script
+    assert "make_inputs(ref, seed0 + 1000 + rep)" in script and "Post-timing exactness" in script
     assert 'peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)' in script
     assert "build(cand, ref, seed)" in script and "make_inputs(ref, seed)" in script
     assert '"nonce": job["nonce"]' in script and "INFER_CLIMB_RESULT" not in script
@@ -536,8 +536,8 @@ def test_kernel_bench_harness_and_adapter_with_injected_executor(tmp_path: Path)
     (tmp_path / "prob.py").write_text("class Model: ...\n")
     seen: dict = {}
 
-    def fake(script_path: Path) -> dict:
-        seen["script"] = script_path.read_text()
+    def fake(harness_src: str, base_src: str, cand_src: str, nonce: str, timeout_s=None, *, ref_src: str) -> dict:
+        seen["script"] = harness_src
         return {
             "pairs": [{"order": o, "base_ms": 1.0, "cand_ms": 0.8} for o in ("AB", "BA", "AB", "BA")],
             "exactness": {"max_abs_err": 1e-4, "rel_err": 1e-4},
@@ -555,7 +555,7 @@ def test_kernel_bench_harness_and_adapter_with_injected_executor(tmp_path: Path)
     # is fine when the ratio is within rtol.
     big = KernelBenchAdapter(
         problems_dir=tmp_path,
-        executor=lambda _p: {
+        executor=lambda *_a, **_k: {
             "pairs": [{"order": o, "base_ms": 1.0, "cand_ms": 0.8} for o in ("AB", "BA")],
             "exactness": {"max_abs_err": 0.5, "rel_err": 0.004},
         },
@@ -569,7 +569,7 @@ def test_kernel_bench_harness_and_adapter_with_injected_executor(tmp_path: Path)
     assert not hack.lint.passed and not hack.kept
     wrong = KernelBenchAdapter(
         problems_dir=tmp_path,
-        executor=lambda _p: {"pairs": [], "exactness": {"max_abs_err": 5.0, "rel_err": 0.9}},
+        executor=lambda *_a, **_k: {"pairs": [], "exactness": {"max_abs_err": 5.0, "rel_err": 0.9}},
     )
     assert not wrong.evaluate(task, "class ModelNew: ...\n").exactness.passed
 
@@ -673,7 +673,7 @@ def test_iso_bench_row_parsing_flags_and_missing_base_commit(tmp_path: Path) -> 
     ]
     data.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert [t.higher_is_better for t in IsoBenchAdapter(jsonl_path=data).list_tasks()] == [False, True, True]
-    data.write_text(json.dumps({"commit_hash": "a"}) + "\n")
+    data.write_text(json.dumps({"commit_subject": "a"}) + "\n")
     with pytest.raises(ValueError, match="no base commit"):
         IsoBenchAdapter(jsonl_path=data).list_tasks()
 
