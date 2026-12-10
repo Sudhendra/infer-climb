@@ -5,3 +5,7 @@ __pycache__/
 dist/
 *.egg-info/
 runs/
+
+env
+.env
+.env.*
