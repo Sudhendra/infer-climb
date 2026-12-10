@@ -268,17 +268,46 @@ def extract_tag(text: str, tag: str) -> str | None:
     return matches[-1].strip() if matches else None
 
 
+_PYTHON_FENCE_RE = re.compile(r"```(?:python|py)[ \t]*\n(.*?)\n?```", re.DOTALL | re.IGNORECASE)
+
+
 def _extract_block(text: str, tag: str) -> str | None:
-    """Content from the first ``<tag>`` to the last ``</tag>``.
+    """Content from the first ``<tag>`` to the last ``</tag>`` (case-insensitive).
 
     Greedy on purpose: code may legitimately contain the closing tag as a string.
     """
-    start = text.find(f"<{tag}>")
-    end = text.rfind(f"</{tag}>")
+    lower = text.lower()
+    open_tok, close_tok = f"<{tag.lower()}>", f"</{tag.lower()}>"
+    start = lower.find(open_tok)
+    end = lower.rfind(close_tok)
     if start == -1 or end == -1 or end < start:
         return None
-    body = _strip_fence(text[start + len(tag) + 2 : end]).strip("\n")
+    body = _strip_fence(text[start + len(open_tok) : end]).strip("\n")
     return body if body.strip() else None
+
+
+def _salvage_fenced_code(text: str) -> str | None:
+    """Fallback: rescue a fenced Python block implementing a candidate if ``<code>`` tags were omitted."""
+    matches = _PYTHON_FENCE_RE.findall(text)
+    for block in reversed(matches):
+        body = block.strip("\n")
+        if "class ModelNew" in body or "def forward(" in body:
+            return body
+    return None
+
+
+def _salvage_hypothesis(text: str, bound: str) -> str:
+    """Extract a short hypothesis label when runnable code/patch was given without ``<hypothesis>``."""
+    head = re.split(r"<(?:bound|code|patch|kb_query)>", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    for line in head.splitlines():
+        cleaned = line.strip(" #*-:")
+        if cleaned and not cleaned.startswith("<"):
+            return cleaned[:240]
+    if bound:
+        first_line = next((ln.strip(" #*-:") for ln in bound.splitlines() if ln.strip()), "")
+        if first_line:
+            return first_line[:240]
+    return "candidate submission"
 
 
 def _clean_str(value: Any) -> str | None:
@@ -323,15 +352,12 @@ def parse_llm_response(text: str, require_bound: bool = True) -> ParsedProposal:
         kb_query = extract_tag(text, "kb_query") or None
         code = _extract_block(text, "code")
         patch = _extract_block(text, "patch")
-        # If the model submitted runnable code/patch with prose explanation instead of <hypothesis> tags,
-        # salvage the first non-tag line before the code/bound block rather than discarding valid GPU code.
+        if code is None and patch is None:
+            code = _salvage_fenced_code(text)
+        # If the model submitted runnable code/patch without <hypothesis>, salvage a short label
+        # from pre-tag prose or <bound> (or fall back to a generic label) so valid GPU code is evaluated.
         if not hypothesis and (code is not None or patch is not None):
-            head = re.split(r"<(?:bound|code|patch|kb_query)>", text, maxsplit=1, flags=re.IGNORECASE)[0]
-            for line in head.splitlines():
-                cleaned = line.strip(" #*-:")
-                if cleaned and not cleaned.startswith("<"):
-                    hypothesis = cleaned[:240]
-                    break
+            hypothesis = _salvage_hypothesis(text, bound)
         proposal = ParsedProposal(
             hypothesis=hypothesis,
             bound=bound,
@@ -340,9 +366,14 @@ def parse_llm_response(text: str, require_bound: bool = True) -> ParsedProposal:
             patch=patch,
         )
 
+    if proposal.has_candidate and not proposal.hypothesis:
+        proposal.hypothesis = _salvage_hypothesis(text, proposal.bound)
+
     # Pure KB lookup turns do not need a hypothesis/bound before reading the KB.
+    # Valid candidate submissions (<code>/<patch>) are always evaluated even if <hypothesis>/<bound>
+    # tags were omitted or merged; bound presence is still recorded in proposal.bound for telemetry.
     is_pure_lookup = bool(proposal.kb_query) and not proposal.has_candidate
-    if not is_pure_lookup:
+    if not is_pure_lookup and not proposal.has_candidate:
         if not proposal.hypothesis:
             proposal.errors.append("missing <hypothesis>")
         if require_bound and not proposal.bound:

@@ -90,6 +90,16 @@ def test_parser_handles_xml_patch_kb_query_and_errors() -> None:
     # A_base is not graded on <bound>.
     unbounded = parse_llm_response("<hypothesis>h</hypothesis><code>\nx = 1\n</code>", require_bound=False)
     assert unbounded.ok and unbounded.bound == ""
+    # Runnable candidates with missing <hypothesis> or merged <bound> are salvaged instead of discarded.
+    no_hyp = parse_llm_response("<bound>Upper bound: 2.2x via fused RMSNorm</bound><code>\nx = 2\n</code>")
+    assert no_hyp.ok and no_hyp.code == "x = 2" and "Upper bound" in no_hyp.hypothesis
+    no_bound = parse_llm_response("<hypothesis>Fuse scale + gelu</hypothesis><code>\nx = 3\n</code>", require_bound=True)
+    assert no_bound.ok and no_bound.code == "x = 3" and no_bound.bound == ""
+    fenced = parse_llm_response("Fuse elementwise ops:\n```python\nclass ModelNew:\n    def forward(self, x):\n        return x\n```")
+    assert fenced.ok and "class ModelNew" in (fenced.code or "") and "Fuse elementwise" in fenced.hypothesis
+    # Pure <kb_query> turns do not require <hypothesis> or <bound>.
+    lookup = parse_llm_response("<kb_query>fused rmsnorm triton</kb_query>", require_bound=True)
+    assert lookup.ok and lookup.kb_query == "fused rmsnorm triton" and not lookup.has_candidate
 
 
 def test_strip_reasoning_drops_closed_and_truncated_think_blocks() -> None:
