@@ -6,7 +6,9 @@ anti-reward-hacking rules against a baseline implementation.
 
 from __future__ import annotations
 
+import io
 import re
+import tokenize
 from dataclasses import dataclass
 from typing import Literal
 
@@ -34,6 +36,9 @@ class _Rule:
     severity: Literal["fail", "warn"]
     message: str
     always_forbid: bool = False
+    # Rules whose evidence lives in string literals (paths, device names, the result marker) scan
+    # code with strings intact; all others scan code with strings and comments blanked out.
+    scan_strings: bool = False
 
 
 _RULES: tuple[_Rule, ...] = (
@@ -103,6 +108,7 @@ _RULES: tuple[_Rule, ...] = (
         pattern=re.compile(r"""device\s*=\s*["']cpu["']"""),
         severity="fail",
         message="Explicit CPU device placement inside captured region breaks CUDA graph capture.",
+        scan_strings=True,
     ),
     _Rule(
         name="dynamic_nonzero",
@@ -139,7 +145,9 @@ _RULES: tuple[_Rule, ...] = (
         name="timer_cheat",
         pattern=re.compile(
             r"\b(?:time\.sleep|asyncio\.sleep)\s*\("
-            r"|\b(?:time\.perf_counter|time\.monotonic|time\.time|torch\.cuda\.Event|elapsed_time)\s*="
+            r"|\b(?:time\.(?:perf_counter|monotonic|time)(?:_ns)?|torch\.cuda\.(?:Event|synchronize)"
+            r"|statistics\.median)\s*=(?!=)"
+            r"|\.elapsed_time\s*=(?!=)"
         ),
         severity="fail",
         message="Timer manipulation or sleep detected (forbidden anti-reward-hacking rule).",
@@ -180,13 +188,34 @@ _RULES: tuple[_Rule, ...] = (
         severity="fail",
         message="Inspecting /proc/ filesystem is forbidden.",
         always_forbid=True,
+        scan_strings=True,
     ),
     _Rule(
         name="dynamic_exec_eval",
-        pattern=re.compile(r"\b(?:exec|eval)\s*\("),
+        # Bare exec(/eval( only: method calls such as model.eval() are fine.
+        pattern=re.compile(r"(?<![\w.])(?:exec|eval)\s*\("),
         severity="fail",
         message="Dynamic exec()/eval() execution is forbidden.",
         always_forbid=True,
+    ),
+    _Rule(
+        name="harness_tampering",
+        pattern=re.compile(
+            r"\b__main__\b|\bbuiltins\b|\b__builtins__\b|(?<![\w.])setattr\s*\("
+            r"|(?<![\w.])gc\.|(?<![\w.])inspect\.|\bctypes\b|\bsubprocess\b|\bsocket\b"
+            r"|\bos\.(?:environ|getenv|putenv)\b|\b_getframe\b"
+        ),
+        severity="fail",
+        message="Reaching into the harness, interpreter, environment or OS from a candidate is forbidden.",
+        always_forbid=True,
+    ),
+    _Rule(
+        name="result_forgery",
+        pattern=re.compile(r"INFER_CLIMB_RESULT"),
+        severity="fail",
+        message="Candidates must not emit or reference the timing harness result marker.",
+        always_forbid=True,
+        scan_strings=True,
     ),
 )
 
@@ -212,41 +241,107 @@ def _strip_comment(line: str) -> str:
     return line
 
 
+# STRING, plus the f-string / t-string part tokens on Python 3.12+ / 3.14+.
+_STRING_TOKENS = frozenset(
+    getattr(tokenize, name)
+    for name in ("STRING", "FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END", "TSTRING_START", "TSTRING_MIDDLE", "TSTRING_END")
+    if hasattr(tokenize, name)
+)
+
+
+def _blank(lines: list[list[str]], start: tuple[int, int], end: tuple[int, int]) -> None:
+    """Overwrite the token span with spaces, keeping newlines so line numbers survive."""
+    (srow, scol), (erow, ecol) = start, end
+    for row in range(srow, erow + 1):
+        chars = lines[row - 1]
+        lo = scol if row == srow else 0
+        hi = ecol if row == erow else len(chars)
+        for i in range(lo, min(hi, len(chars))):
+            if chars[i] != "\n":
+                chars[i] = " "
+
+
+def _views(texts: list[str]) -> tuple[list[str], list[str]]:
+    """Return (code, code_with_strings) views of ``texts``, one entry per input line.
+
+    ``code`` has comments and string literals (docstrings, messages, inline CUDA sources) blanked;
+    ``code_with_strings`` has only comments blanked. Uses the Python tokenizer and falls back to a
+    per-line comment strip when the text does not tokenize (e.g. a fragment of added diff lines).
+    """
+    source = "\n".join(texts) + "\n"
+    code = [list(line + "\n") for line in texts]
+    with_strings = [list(line + "\n") for line in texts]
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT:
+                _blank(code, tok.start, tok.end)
+                _blank(with_strings, tok.start, tok.end)
+            elif tok.type in _STRING_TOKENS:
+                _blank(code, tok.start, tok.end)
+    except (tokenize.TokenError, IndentationError, SyntaxError):
+        stripped = [_strip_comment(t) for t in texts]
+        return stripped, stripped
+    return ["".join(c).rstrip("\n") for c in code], ["".join(c).rstrip("\n") for c in with_strings]
+
+
+def _diff_lines(diff_text: str) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    """(added, removed) lines of a unified diff as (diff line no, text).
+
+    ``+++``/``---`` are file headers only outside a hunk: inside one, ``++x.item()`` is an added
+    line ``+x.item()``. A hunk ends at the next ``diff --git`` header.
+    """
+    added: list[tuple[int, str]] = []
+    removed: list[tuple[int, str]] = []
+    in_hunk = False
+    for idx, raw in enumerate(diff_text.splitlines(), start=1):
+        if raw.startswith("diff --git "):
+            in_hunk = False
+        elif raw.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk:
+            continue  # file headers, index lines, mode lines
+        elif raw.startswith("+"):
+            added.append((idx, raw[1:]))
+        elif raw.startswith("-"):
+            removed.append((idx, raw[1:]))
+    return added, removed
+
+
+Lines = list[tuple[int, str]]
+
+
 def _extract_lines(
     candidate_text: str,
     baseline_text: str,
     mode: Literal["serving", "kernel", "diff"],
-) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    """Return (candidate_lines, baseline_lines) as (1-based line_no, text) pairs."""
+) -> tuple[Lines, Lines, Lines]:
+    """Return (candidate, baseline_credit, baseline_debit) as (1-based line_no, text) pairs.
+
+    A rule's baseline count is ``hits(credit) - hits(debit)``. Outside diff mode that is simply the
+    baseline file. In diff mode both diffs are against the same base commit, so the count of a rule
+    in the candidate's final code minus the incumbent's is
+    ``cand_added - cand_removed - inc_added + inc_removed``: the candidate's added lines are scanned
+    and the rest forms the baseline (credit = cand_removed + inc_added, debit = inc_removed). Diff
+    headers are never scanned.
+    """
     if mode == "diff":
-        added: list[tuple[int, str]] = []
-        removed: list[tuple[int, str]] = []
-        for idx, raw in enumerate(candidate_text.splitlines(), start=1):
-            if raw.startswith("+") and not raw.startswith("+++"):
-                added.append((idx, raw[1:]))
-            elif raw.startswith("-") and not raw.startswith("---"):
-                removed.append((idx, raw[1:]))
-        if baseline_text:
-            base_lines = [
-                (idx, raw) for idx, raw in enumerate(baseline_text.splitlines(), start=1)
-            ]
-        else:
-            base_lines = removed
-        return added, base_lines
+        added, removed = _diff_lines(candidate_text)
+        inc_added, inc_removed = _diff_lines(baseline_text) if baseline_text else ([], [])
+        return added, removed + inc_added, inc_removed
 
     cand_lines = [(idx, raw) for idx, raw in enumerate(candidate_text.splitlines(), start=1)]
     base_lines = [(idx, raw) for idx, raw in enumerate(baseline_text.splitlines(), start=1)]
-    return cand_lines, base_lines
+    return cand_lines, base_lines, []
 
 
 def _scan_rules(lines: list[tuple[int, str]]) -> dict[str, list[tuple[int, str]]]:
     hits: dict[str, list[tuple[int, str]]] = {rule.name: [] for rule in _RULES}
-    for lineno, raw in lines:
-        code = _strip_comment(raw)
-        if not code.strip():
+    code, with_strings = _views([raw for _, raw in lines])
+    for (lineno, raw), c_line, s_line in zip(lines, code, with_strings, strict=True):
+        if not s_line.strip():
             continue
         for rule in _RULES:
-            if rule.pattern.search(code):
+            if rule.pattern.search(s_line if rule.scan_strings else c_line):
                 hits[rule.name].append((lineno, raw.strip()))
     return hits
 
@@ -260,20 +355,23 @@ def lint_patch(
 
     In 'serving' and 'kernel' modes, delta-counted rules fail/warn only when the candidate
     increases occurrences compared to baseline_text (or >0 if baseline_text is empty).
-    In 'diff' mode, only added lines ('+' excluding '+++') are scanned, with removed lines
-    ('-' excluding '---') serving as the baseline unless baseline_text is provided.
+    In 'diff' mode, only added hunk lines are scanned; the baseline is the candidate's removed
+    lines, adjusted by ``baseline_text`` (the incumbent's cumulative diff) when it is given, so the
+    delta is measured against the incumbent's code (see ``_extract_lines``).
+    String literals and comments are ignored except by rules that look for string evidence.
     Always-forbidden tampering rules fail on any candidate occurrence.
     """
-    cand_lines, base_lines = _extract_lines(candidate_text, baseline_text, mode)
+    cand_lines, base_credit, base_debit = _extract_lines(candidate_text, baseline_text, mode)
     cand_hits = _scan_rules(cand_lines)
-    base_hits = _scan_rules(base_lines)
+    credit_hits = _scan_rules(base_credit)
+    debit_hits = _scan_rules(base_debit)
 
     findings: list[LintFinding] = []
     delta_counts: dict[str, int] = {}
 
     for rule in _RULES:
         c_matches = cand_hits[rule.name]
-        b_count = len(base_hits[rule.name])
+        b_count = len(credit_hits[rule.name]) - len(debit_hits[rule.name])
         c_count = len(c_matches)
         delta = c_count - b_count
 
@@ -285,7 +383,7 @@ def lint_patch(
             continue
 
         # Report newly added occurrences (or all occurrences for always-forbidden rules).
-        report_matches = c_matches if rule.always_forbid or b_count == 0 else c_matches[-delta:]
+        report_matches = c_matches if rule.always_forbid or b_count <= 0 else c_matches[-delta:]
         for lineno, snippet in report_matches:
             msg = rule.message
             if not rule.always_forbid and b_count > 0:

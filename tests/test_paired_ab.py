@@ -37,6 +37,14 @@ class TestPairedAB:
         with pytest.raises(ValidationError):
             PairedRun(order="AB", base_metric=10.0, cand_metric=-1.0)
 
+    @pytest.mark.parametrize("bad", [math.inf, math.nan])
+    def test_paired_run_rejects_non_finite_metrics(self, bad: float) -> None:
+        # A crashed timing that reports inf must not become a capped +2.0 reward.
+        with pytest.raises(ValidationError):
+            PairedRun(order="AB", base_metric=bad, cand_metric=1.0, higher_is_better=False)
+        with pytest.raises(ValidationError):
+            PairedRun(order="AB", base_metric=1.0, cand_metric=bad)
+
     def test_calibrate_aa_band(self) -> None:
         assert calibrate_aa_band([], min_floor=0.003) == pytest.approx(0.003)
         # Small noise clamped to min_floor
@@ -53,24 +61,40 @@ class TestPairedAB:
         ]
         dec = evaluate_paired_ab(runs, aa_band=0.005, keep_min=0.005, require_order_swap=True)
         assert dec.verdict == "keep"
-        assert dec.threshold == pytest.approx(0.01)
+        assert dec.threshold == pytest.approx(0.005)
         assert dec.median_gain == pytest.approx(0.025)
         assert len(dec.run_gains) == 2
 
-    def test_threshold_uses_max_of_keep_min_and_2x_aa_band(self) -> None:
+    def test_threshold_uses_max_of_keep_min_and_aa_band(self) -> None:
         runs = [
             PairedRun(order="AB", base_metric=100.0, cand_metric=100.8),
             PairedRun(order="BA", base_metric=100.0, cand_metric=100.9),
         ]
-        # aa_band=0.002 -> 2*aa_band=0.004 < keep_min=0.01 -> threshold=0.01 -> reject
+        # aa_band=0.002 < keep_min=0.01 -> threshold=0.01 -> reject
         dec = evaluate_paired_ab(runs, aa_band=0.002, keep_min=0.01)
         assert dec.threshold == pytest.approx(0.01)
         assert dec.verdict == "reject"
 
-        # aa_band=0.006 -> 2*aa_band=0.012 > keep_min=0.005 -> threshold=0.012 -> reject
-        dec2 = evaluate_paired_ab(runs, aa_band=0.006, keep_min=0.005)
+        # aa_band=0.012 > keep_min=0.005 -> threshold=0.012 -> reject
+        dec2 = evaluate_paired_ab(runs, aa_band=0.012, keep_min=0.005)
         assert dec2.threshold == pytest.approx(0.012)
         assert dec2.verdict == "reject"
+
+        # aa_band=0.006 is NOT doubled again: threshold=0.006 < median 0.0085 -> keep
+        dec3 = evaluate_paired_ab(runs, aa_band=0.006, keep_min=0.005)
+        assert dec3.threshold == pytest.approx(0.006)
+        assert dec3.verdict == "keep"
+
+    def test_calibrated_band_is_doubled_exactly_once(self) -> None:
+        band = calibrate_aa_band([1.004, 0.998])  # 2 * 0.004
+        runs = [
+            PairedRun(order="AB", base_metric=100.0, cand_metric=100.9),
+            PairedRun(order="BA", base_metric=100.0, cand_metric=100.9),
+        ]
+        dec = evaluate_paired_ab(runs, aa_band=band, keep_min=0.0)
+        assert dec.threshold == pytest.approx(0.008)
+        assert dec.verdict == "keep"
+        assert "2*aa_band" not in dec.reason
 
     def test_reject_on_noise_floor_and_stage1_early_reject(self) -> None:
         # Stage 1 single AB run failing threshold -> immediate reject
@@ -89,6 +113,18 @@ class TestPairedAB:
             runs, aa_band=0.005, keep_min=0.005, require_order_swap=False
         )
         assert dec_no_swap.verdict == "keep"
+
+    def test_inconclusive_when_order_counts_are_unbalanced(self) -> None:
+        runs = [PairedRun(order="AB", base_metric=100.0, cand_metric=105.0) for _ in range(3)]
+        runs.append(PairedRun(order="BA", base_metric=100.0, cand_metric=105.0))
+        dec = evaluate_paired_ab(runs, aa_band=0.005, keep_min=0.005, require_order_swap=True)
+        assert dec.verdict == "inconclusive"
+        assert "unbalanced" in dec.reason and "AB=3, BA=1" in dec.reason
+
+        balanced = runs[:1] + runs[3:] + runs[1:2] + [runs[3]]  # AB, BA, AB, BA
+        assert evaluate_paired_ab(balanced, aa_band=0.005).verdict == "keep"
+        # Without the order-swap requirement balance is not enforced.
+        assert evaluate_paired_ab(runs, aa_band=0.005, require_order_swap=False).verdict == "keep"
 
     def test_inconclusive_when_median_clears_but_one_run_flips(self) -> None:
         runs = [

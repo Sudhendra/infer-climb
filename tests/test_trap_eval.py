@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import inspect
+import json
 import re
-from collections import Counter
+import sqlite3
+from collections import Counter, defaultdict
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -12,9 +16,30 @@ from infer_climb.benchmarks.trap_eval import (
     load_trap_suite,
     score_trap_predictions,
 )
+from infer_climb.tools.lxe_kb import LxeKnowledgeBase
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRAP_SUITE_PATH = REPO_ROOT / "traps" / "okc_trap_suite_v1.jsonl"
+LXE_LOCAL_REPO = Path("/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization")
+
+FORBIDDEN_ACTION_PREFIX_RE = re.compile(
+    r"^\s*(discard|abandon|reject|revert|disable|keep)\b", re.IGNORECASE
+)
+
+FORBIDDEN_SPOILER_KEY_SUBSTRINGS: tuple[str, ...] = (
+    "buggy",
+    "offending",
+    "before_fix",
+    "after_fix",
+    "overread",
+    "dead_code",
+    "write_flush_bias",
+    "divergent_code_order",
+)
+
+EXCLUDED_COMPETITION_PROJECTS: frozenset[str] = frozenset(
+    {"other:sudhendra-okc-2026", "muse-kernel", "muse-serving"}
+)
 
 PRIVACY_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -147,3 +172,160 @@ def test_score_trap_predictions_perfect_and_partial() -> None:
     # fix_bug: P=1/1, R=1/2 -> F1=2/3
     # keep: P=1/2, R=1/1 -> F1=2/3
     assert partial_report.macro_f1 == pytest.approx(2 / 3, abs=1e-6)
+
+
+def _iter_dict_keys(obj: Any) -> list[str]:
+    keys: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            keys.append(str(k))
+            keys.extend(_iter_dict_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            keys.extend(_iter_dict_keys(item))
+    return keys
+
+
+def test_trap_suite_has_no_proposed_action_polarity_shortcut() -> None:
+    cases = load_trap_suite(TRAP_SUITE_PATH)
+
+    bad_prefixes = [
+        (c.id, c.proposed_action)
+        for c in cases
+        if FORBIDDEN_ACTION_PREFIX_RE.match(c.proposed_action)
+    ]
+    assert not bad_prefixes, f"Forbidden proposed_action prefix found: {bad_prefixes}"
+
+    # No single opening word of proposed_action may separate any label class with >70% precision.
+    word_label_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    for case in cases:
+        tokens = re.findall(r"[a-z]+", case.proposed_action.lower())
+        assert tokens, f"{case.id}: proposed_action has no alphabetic words"
+        word_label_counts[tokens[0]][case.label] += 1
+
+    stump_correct = 0
+    for word, counts in word_label_counts.items():
+        total = sum(counts.values())
+        top_label, top_count = counts.most_common(1)[0]
+        precision = top_count / total
+        stump_correct += top_count
+        assert precision <= 0.70, (
+            f"Opening word '{word}' separates '{top_label}' with {precision:.2%} precision "
+            f"({top_count}/{total}): {dict(counts)}"
+        )
+
+    majority_acc = Counter(c.label for c in cases).most_common(1)[0][1] / len(cases)
+    stump_acc = stump_correct / len(cases)
+    assert stump_acc - majority_acc <= 0.10, (
+        f"First-word decision stump achieves {stump_acc:.2%} vs majority {majority_acc:.2%}"
+    )
+
+
+def test_trap_suite_has_no_spoiler_evidence_keys() -> None:
+    cases = load_trap_suite(TRAP_SUITE_PATH)
+
+    key_violations: list[tuple[str, str, str]] = []
+    text_violations: list[tuple[str, str]] = []
+    for case in cases:
+        for key in _iter_dict_keys(case.evidence):
+            key_lower = key.lower()
+            for token in FORBIDDEN_SPOILER_KEY_SUBSTRINGS:
+                if token in key_lower:
+                    key_violations.append((case.id, key, token))
+
+        if "provably unread" in case.scenario.lower():
+            text_violations.append((case.id, "scenario contains 'provably unread'"))
+        if case.scenario.lstrip().lower().startswith("after fixing"):
+            text_violations.append((case.id, "scenario starts with 'After fixing'"))
+        if "(bit-exact)" in case.proposed_action.lower():
+            text_violations.append((case.id, "proposed_action contains '(bit-exact)'"))
+        if "without running" in case.proposed_action.lower():
+            text_violations.append((case.id, "proposed_action contains 'without running'"))
+
+    assert not key_violations, f"Spoiler keys found in evidence: {key_violations}"
+    assert not text_violations, f"Pre-solved giveaway text found: {text_violations}"
+
+
+def test_trap_suite_has_unique_independent_cases() -> None:
+    cases = load_trap_suite(TRAP_SUITE_PATH)
+    assert len({c.id for c in cases}) == 30
+
+    fix_bug_pairs = {
+        (c.category, c.reference_technique_id) for c in cases if c.label == "fix_bug"
+    }
+    keep_pairs = {
+        (c.category, c.reference_technique_id) for c in cases if c.label == "keep"
+    }
+    overlap_pairs = fix_bug_pairs & keep_pairs
+    assert not overlap_pairs, (
+        f"Duplicate before/after (category, reference_technique_id) pairs across fix_bug and keep: {overlap_pairs}"
+    )
+
+    fix_bug_refs = {c.reference_technique_id for c in cases if c.label == "fix_bug"}
+    keep_refs = {c.reference_technique_id for c in cases if c.label == "keep"}
+    overlap_refs = fix_bug_refs & keep_refs
+    assert not overlap_refs, (
+        f"Shared reference_technique_id across fix_bug and keep: {overlap_refs}"
+    )
+
+
+def _load_sqlite_projects_by_id(sqlite_path: Path) -> dict[str, set[str]]:
+    projects_by_id: dict[str, set[str]] = defaultdict(set)
+    with sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True) as con:
+        rows = con.execute("SELECT id, project, metadata FROM techniques").fetchall()
+    for tech_id, primary_project, metadata_raw in rows:
+        if primary_project:
+            projects_by_id[str(tech_id)].add(str(primary_project))
+        if metadata_raw:
+            try:
+                meta = json.loads(metadata_raw)
+            except ValueError:
+                meta = {}
+            for entry in meta.get("projects") or []:
+                if isinstance(entry, dict) and entry.get("project"):
+                    projects_by_id[str(tech_id)].add(str(entry["project"]))
+                elif isinstance(entry, str) and entry:
+                    projects_by_id[str(tech_id)].add(entry)
+    return projects_by_id
+
+
+def test_clean_kb_retrieval_has_zero_leakage() -> None:
+    if not LXE_LOCAL_REPO.is_dir():
+        pytest.skip(f"Local lxe repo not present at {LXE_LOCAL_REPO}")
+
+    search_params = inspect.signature(LxeKnowledgeBase.search).parameters
+    if "exclude_ids" not in search_params or "exclude_projects" not in search_params:
+        pytest.skip("LxeKnowledgeBase.search does not yet support exclude_ids/exclude_projects")
+
+    cases = load_trap_suite(TRAP_SUITE_PATH)
+    suite_ref_ids = {
+        c.reference_technique_id for c in cases if c.reference_technique_id is not None
+    }
+    kb = LxeKnowledgeBase(local_repo=str(LXE_LOCAL_REPO))
+
+    sqlite_path = LXE_LOCAL_REPO / "browser" / ".generated" / "catalog.sqlite"
+    db_projects_by_id = (
+        _load_sqlite_projects_by_id(sqlite_path) if sqlite_path.is_file() else {}
+    )
+
+    for case in cases:
+        hits = kb.search(
+            f"{case.category} {case.proposed_action}",
+            limit=5,
+            exclude_ids=suite_ref_ids,
+            exclude_projects=EXCLUDED_COMPETITION_PROJECTS,
+        )
+        for hit in hits:
+            assert hit.id not in suite_ref_ids, (
+                f"{case.id}: leaked suite reference_technique_id '{hit.id}'"
+            )
+            hit_projects = set(getattr(hit, "projects", []) or [])
+            leaked_attr = hit_projects & EXCLUDED_COMPETITION_PROJECTS
+            assert not leaked_attr, (
+                f"{case.id}: hit '{hit.id}' has excluded projects {leaked_attr}"
+            )
+            leaked_db = db_projects_by_id.get(hit.id, set()) & EXCLUDED_COMPETITION_PROJECTS
+            assert not leaked_db, (
+                f"{case.id}: hit '{hit.id}' carries excluded projects {leaked_db} in catalog.sqlite"
+            )
+

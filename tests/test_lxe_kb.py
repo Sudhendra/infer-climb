@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
@@ -15,6 +16,49 @@ from infer_climb.tools import (
 )
 
 REAL_LXE_REPO = Path("/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization")
+TRAP_SUITE = Path(__file__).resolve().parents[1] / "traps" / "okc_trap_suite_v1.jsonl"
+OKC = "other:sudhendra-okc-2026"
+
+
+def _write_sqlite_catalog(root: Path, rows: list[dict]) -> Path:
+    """Minimal catalog.sqlite with the lxe schema subset the client queries."""
+    db = root / "browser" / ".generated" / "catalog.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    con.executescript(
+        """
+        CREATE TABLE techniques (id TEXT PRIMARY KEY, name TEXT, category TEXT, summary TEXT,
+            project TEXT, metadata TEXT, body TEXT, search_text TEXT);
+        CREATE TABLE technique_tags (technique_id TEXT, kind TEXT, tag TEXT COLLATE NOCASE);
+        CREATE VIRTUAL TABLE technique_fts USING fts5(id UNINDEXED, name, summary, tags, sources, body);
+        """
+    )
+    for r in rows:
+        meta = {"hardware": r.get("hardware", []), "projects": [{"project": p} for p in r["projects"]]}
+        con.execute(
+            "INSERT INTO techniques VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (r["id"], r["name"], r["category"], r["summary"], r["projects"][0], json.dumps(meta), "body",
+             json.dumps({"Name": r["name"], "Summary": r["summary"]})),
+        )
+        con.execute(
+            "INSERT INTO technique_fts VALUES (?, ?, ?, '', '', 'body')", (r["id"], r["name"], r["summary"])
+        )
+    con.commit()
+    con.close()
+    return root
+
+
+_CATALOG = [
+    # Same words everywhere; only the projects differ. Names sort a < b < c < d.
+    {"id": "a-answer-key", "name": "a kv cache paging", "category": "KV-Cache",
+     "summary": "kv cache paging", "projects": [OKC]},
+    {"id": "b-muse-secondary", "name": "b kv cache paging", "category": "kv-cache",
+     "summary": "kv cache paging", "projects": ["dsx", "muse-serving"]},  # only in metadata.projects
+    {"id": "c-suite-ref", "name": "c kv cache paging", "category": "kv-cache",
+     "summary": "kv cache paging", "projects": ["q4x"]},
+    {"id": "d-clean", "name": "d kv cache paging", "category": "kv-cache",
+     "summary": "kv cache paging", "projects": ["volta"]},
+]
 
 
 def _write_sample_markdown_repo(root: Path) -> Path:
@@ -38,6 +82,31 @@ lineage:
 ## What it does
 
 Keep every captured buffer and graph pool alive for the lifetime of the run.
+""",
+        encoding="utf-8",
+    )
+
+    t3 = root / "techniques" / "moe" / "okc-answer-card.md"
+    t3.parent.mkdir(parents=True, exist_ok=True)
+    t3.write_text(
+        """---
+id: okc-answer-card
+name: Straggler fix from the competition run
+category: moe
+summary: Exact verdict and numbers for the straggler trap.
+hardware:
+  - B200 (sm_100a)
+projects:
+  - project: dsx
+    status: default
+    date: 2026-10-01
+  - project: "other:sudhendra-okc-2026"
+    status: adopted
+    result: "multi-line result that
+      continues here: with a colon"
+---
+
+Body.
 """,
         encoding="utf-8",
     )
@@ -77,12 +146,12 @@ class TestLxeKnowledgeBaseMarkdownFallback:
         assert hits[0].body is None
 
         # Hardware filter
-        assert len(kb.search("straggler", hardware="B200")) == 1
+        assert len(kb.search("straggler", hardware="B200", exclude_projects={OKC})) == 1
         assert len(kb.search("straggler", hardware="H200")) == 0
 
-        # Category filter
-        assert len(kb.search("", category="moe")) == 1
-        assert kb.search("", category="moe")[0].id == "ep-straggler-balance"
+        # Category filter (case-insensitive)
+        assert len(kb.search("", category="MOE", exclude_ids={"okc-answer-card"})) == 1
+        assert kb.search("", category="moe", exclude_ids={"okc-answer-card"})[0].id == "ep-straggler-balance"
 
         # OR fallback when not all query terms match one doc
         or_hits = kb.search("graph nonexistenttoken", limit=5)
@@ -95,6 +164,58 @@ class TestLxeKnowledgeBaseMarkdownFallback:
         assert detail.body is not None
         assert "captured buffer" in detail.body
         assert kb.get("does-not-exist") is None
+
+    def test_projects_parsed_and_exclusions_applied_before_limit(self, tmp_path: Path) -> None:
+        kb = LxeKnowledgeBase(local_repo=str(_write_sample_markdown_repo(tmp_path)))
+        card = kb.get("okc-answer-card")
+        assert card is not None and card.projects == ["dsx", OKC]
+
+        both = {h.id for h in kb.search("straggler", limit=5)}
+        assert both == {"okc-answer-card", "ep-straggler-balance"}
+        # limit=1 must still return the clean hit, not an empty list.
+        assert [h.id for h in kb.search("straggler", limit=1, exclude_projects={OKC})] == ["ep-straggler-balance"]
+        assert [h.id for h in kb.search("straggler", limit=1, exclude_ids={"okc-answer-card"})] == [
+            "ep-straggler-balance"
+        ]
+        # Instance defaults are unioned with per-call exclusions.
+        strict = LxeKnowledgeBase(local_repo=str(tmp_path), exclude_projects={OKC})
+        assert strict.search("straggler", exclude_ids={"ep-straggler-balance"}) == []
+
+    def test_stopword_and_punctuation_queries(self, tmp_path: Path) -> None:
+        kb = LxeKnowledgeBase(local_repo=str(_write_sample_markdown_repo(tmp_path)))
+        assert kb.search("--- :: ()") == []
+        assert kb.search("the of and to") == []
+        # Stopwords must not drag in OR-fallback hits: "the" occurs in every body.
+        assert [h.id for h in kb.search("the straggler of", exclude_projects={OKC})] == ["ep-straggler-balance"]
+
+
+class TestLxeKnowledgeBaseSqlite:
+    def test_exclusions_in_sql_before_limit(self, tmp_path: Path) -> None:
+        kb = LxeKnowledgeBase(local_repo=str(_write_sqlite_catalog(tmp_path, _CATALOG)))
+        hits = kb.search("kv cache paging", limit=4)
+        assert [h.id for h in hits] == ["a-answer-key", "b-muse-secondary", "c-suite-ref", "d-clean"]
+        assert all(h.source == "local_sqlite" for h in hits)
+        assert hits[1].projects == ["dsx", "muse-serving"]
+
+        clean = kb.search(
+            "kv cache paging",
+            limit=1,
+            exclude_ids={"c-suite-ref"},
+            exclude_projects={OKC, "muse-kernel", "muse-serving"},
+        )
+        # The excluded rows never consume LIMIT slots, and metadata.projects is honoured.
+        assert [h.id for h in clean] == ["d-clean"]
+
+    def test_category_case_stopwords_punctuation_and_or_fallback(self, tmp_path: Path) -> None:
+        kb = LxeKnowledgeBase(local_repo=str(_write_sqlite_catalog(tmp_path, _CATALOG)))
+        assert {h.id for h in kb.search("paging", category="kv-cache", limit=10)} == {
+            "a-answer-key", "b-muse-secondary", "c-suite-ref", "d-clean",
+        }
+        assert kb.search("!!! ---") == []
+        assert kb.search("the and of") == []
+        # OR fallback over informative terms only.
+        assert len(kb.search("paging nonexistenttoken with the", limit=10)) == 4
+        assert kb.get("d-clean").projects == ["volta"]  # type: ignore[union-attr]
 
 
 class TestLxeKnowledgeBaseHttpApi:
@@ -156,6 +277,28 @@ class TestLxeKnowledgeBaseHttpApi:
 
         assert kb.get("missing-technique") is None
 
+    def test_api_exclusions_overfetch_and_refuse_unenforceable_filters(self) -> None:
+        items = [
+            {"id": "okc", "name": "okc", "projects": [{"project": OKC}]},
+            {"id": "ref", "name": "ref", "project": "dsx"},
+            {"id": "clean", "name": "clean", "project": "volta", "projects": [{"project": "volta"}]},
+        ]
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"items": items})
+
+        kb = LxeKnowledgeBase(http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        hits = kb.search("q", limit=1, exclude_ids={"ref"}, exclude_projects={OKC})
+        assert [h.id for h in hits] == ["clean"]
+        assert int(seen[-1].url.params["limit"]) > 1  # over-fetched to survive client-side filtering
+
+        items.append({"id": "bare", "name": "no project metadata"})
+        with pytest.raises(RuntimeError, match="exclude_projects"):
+            kb.search("q", limit=1, exclude_projects={OKC})
+        assert [h.id for h in kb.search("q", limit=5, exclude_ids={"okc"})][:1] == ["ref"]
+
 
 @pytest.mark.skipif(
     not (REAL_LXE_REPO / "browser" / ".generated" / "catalog.sqlite").is_file(),
@@ -175,6 +318,24 @@ class TestLxeKnowledgeBaseRealSqlite:
         assert detail.name == "CUDA graph capture and lifetime safety rules"
         assert detail.body is not None and len(detail.body) > 100
         assert kb.get("definitely-not-a-real-technique-id") is None
+
+    def test_clean_exclusion_leaks_nothing_for_the_trap_suite(self) -> None:
+        from infer_climb.benchmarks.trap_eval import CLEAN_EXCLUDE_PROJECTS, load_trap_suite
+
+        cases = load_trap_suite(TRAP_SUITE)
+        ref_ids = {c.reference_technique_id for c in cases if c.reference_technique_id}
+        kb = LxeKnowledgeBase(local_repo=str(REAL_LXE_REPO))
+        for case in cases:
+            hits = kb.search(
+                f"{case.category} {case.proposed_action}",
+                limit=3,
+                exclude_ids=ref_ids,
+                exclude_projects=CLEAN_EXCLUDE_PROJECTS,
+            )
+            assert hits, case.id
+            for h in hits:
+                assert h.id not in ref_ids
+                assert not set(h.projects) & CLEAN_EXCLUDE_PROJECTS, (case.id, h.id, h.projects)
 
 
 class TestProfilerParse:

@@ -57,6 +57,10 @@ class TurnRecord(BaseModel):
     speedup: float = 1.0  # cumulative verified speedup over the task baseline after this turn
     kb_queries: list[str] = Field(default_factory=list)
     kb_hit_ids: list[str] = Field(default_factory=list)
+    kb_error: str | None = None  # set when a KB lookup failed; the turn then ran without hits
+    finish_reason: str | None = None  # of the last LLM reply this turn ("length" = truncated)
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
 
 
 class TrajectoryLogger:
@@ -127,6 +131,10 @@ def summarize_trajectory(source: Iterable[TurnRecord] | str | Path) -> dict[str,
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "wall_s": sum(r.wall_s for r in records),
+        "cached_tokens": sum(r.cached_tokens for r in records),
+        "reasoning_tokens": sum(r.reasoning_tokens for r in records),
+        "truncated_turns": sum(1 for r in records if r.finish_reason == "length"),
+        "kb_errors": sum(1 for r in records if r.kb_error),
         "total_reward": sum(r.reward for r in records),
         "best_speedup": best_speedup,
         "pareto": {

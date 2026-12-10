@@ -14,6 +14,9 @@ LINT_FAIL_PENALTY: float = -1.0
 EXACTNESS_FAIL_PENALTY: float = -1.0
 MEMORY_FAIL_PENALTY: float = -0.5
 MAX_SPEEDUP_REWARD: float = 2.0
+# Infrastructure failures (LLM outage, crashed harness, missing hooks) are not the model's doing:
+# they score 0 and should be masked out of RL batches, never penalised like a reward hack.
+INFRA_ERROR_REWARD: float = 0.0
 
 
 class StepVerdict(BaseModel):

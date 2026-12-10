@@ -1,4 +1,4 @@
-"""Typer CLI: ``infer-climb verify | lxe-search | trap-eval | run``."""
+"""Typer CLI: ``infer-climb verify | lxe-search | trap-eval | compare-arms | run``."""
 
 from __future__ import annotations
 
@@ -10,9 +10,23 @@ import typer
 
 from infer_climb import __version__
 from infer_climb.benchmarks.base import BenchmarkAdapter, MockBenchmarkAdapter
-from infer_climb.benchmarks.trap_eval import load_trap_suite, run_trap_eval, score_trap_predictions
+from infer_climb.benchmarks.trap_eval import (
+    TRAP_ARMS,
+    TrapEvalReport,
+    compare_arms,
+    load_trap_suite,
+    run_trap_eval,
+    score_trap_predictions,
+)
 from infer_climb.loop.method_prompt import ARMS
-from infer_climb.loop.runner import HillClimbConfig, LLMClient, MockLLMClient, OpenAICompatClient, run_hill_climb
+from infer_climb.loop.runner import (
+    DEFAULT_MAX_TOKENS,
+    HillClimbConfig,
+    LLMClient,
+    MockLLMClient,
+    OpenAICompatClient,
+    run_hill_climb,
+)
 from infer_climb.loop.trajectory import TrajectoryLogger, to_jsonable
 from infer_climb.tools.lxe_kb import LxeKnowledgeBase
 from infer_climb.verifier import (
@@ -31,6 +45,8 @@ app = typer.Typer(
 )
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
+FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
+KB_ERROR_EXIT = 3
 
 
 def _version(value: bool) -> None:
@@ -52,10 +68,17 @@ def _check_arm(arm: str) -> str:
     return arm
 
 
+def _resolve_base_url(model: str, base_url: str) -> str:
+    """Fireworks model ids go to Fireworks unless a base URL was given explicitly."""
+    if model.startswith("accounts/fireworks/") and base_url == DEFAULT_BASE_URL:
+        return FIREWORKS_BASE_URL
+    return base_url
+
+
 def _make_llm(model: str, base_url: str, api_key: Optional[str]) -> LLMClient:
     if model == "mock":
         return MockLLMClient()
-    return OpenAICompatClient(base_url=base_url, api_key=api_key, model=model)
+    return OpenAICompatClient(base_url=_resolve_base_url(model, base_url), api_key=api_key, model=model)
 
 
 def _emit(data: Any) -> None:
@@ -145,43 +168,91 @@ def lxe_search(
 def trap_eval(
     suite: Path = typer.Argument(..., exists=True, dir_okay=False, help="Trap suite JSONL."),
     model: str = typer.Option("mock", help="Model name; 'mock' runs offline."),
-    arm: str = typer.Option("A_base", help="Arm: A_base | B_lxe_method | C_baked | D_rl."),
-    base_url: str = typer.Option(DEFAULT_BASE_URL, help="OpenAI-compatible base URL."),
-    api_key: Optional[str] = typer.Option(None, help="API key (default: FIREWORKS_API_KEY / OPENAI_API_KEY)."),
+    arm: str = typer.Option("A_base", help=f"Arm: {' | '.join(TRAP_ARMS)}."),
+    base_url: str = typer.Option(
+        DEFAULT_BASE_URL, help="OpenAI-compatible base URL (accounts/fireworks/* models default to Fireworks)."
+    ),
+    api_key: Optional[str] = typer.Option(None, help="API key (default: by host, FIREWORKS_API_KEY / OPENAI_API_KEY)."),
     predictions: Optional[Path] = typer.Option(None, exists=True, help="Score a {id: label} JSON file instead of a model."),
-    lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout for retrieval (arms other than A)."),
+    lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout for KB arms (else the live API is used)."),
     out: Optional[Path] = typer.Option(None, help="Write the full report JSON here."),
+    cases_out: Optional[Path] = typer.Option(None, help="Append one JSONL row per case (raw reply, usage, KB hits)."),
+    max_tokens: int = typer.Option(DEFAULT_MAX_TOKENS, help="Max completion tokens per call."),
+    temperature: float = typer.Option(0.0, help="Sampling temperature."),
+    seed: Optional[int] = typer.Option(42, help="Sampling seed (repeat r uses seed + r)."),
+    repeats: int = typer.Option(1, min=1, help="Identical runs per case; >1 reports mean/std and A/A agreement."),
+    workers: int = typer.Option(4, min=1, help="Concurrent requests."),
 ) -> None:
     """Score a model (or a predictions file) on the eval-only trap suite."""
-    _check_arm(arm)
+    if arm not in TRAP_ARMS:
+        raise typer.BadParameter(f"must be one of {', '.join(TRAP_ARMS)}", param_hint="--arm")
     cases = load_trap_suite(suite)
     if predictions is not None:
         report = score_trap_predictions(cases, json.loads(predictions.read_text(encoding="utf-8")))
     else:
-        kb = LxeKnowledgeBase(local_repo=lxe_repo) if lxe_repo else None
+        kb = LxeKnowledgeBase(local_repo=lxe_repo) if TRAP_ARMS[arm]["kb"] else None
         llm = (
-            MockLLMClient(responses=["<label>reject</label>"] * max(1, len(cases)))
+            MockLLMClient(responses=["<label>reject</label>"])
             if model == "mock"
             else _make_llm(model, base_url, api_key)
         )
-        report = run_trap_eval(cases, llm, arm, kb=kb)
+        report = run_trap_eval(
+            cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,
+            repeats=repeats, max_workers=workers, cases_out=cases_out,
+        )
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    lo, hi = report.accuracy_ci95
     typer.echo(
-        f"total={report.total} accuracy={report.accuracy:.3f} macro_f1={report.macro_f1:.3f} "
-        f"majority={report.majority_class}@{report.majority_baseline_acc:.3f} "
-        f"lift={report.lift_over_majority:+.3f} unparsed={report.unparsed}"
+        f"total={report.total} accuracy={report.accuracy:.3f} ci95=[{lo:.3f},{hi:.3f}] "
+        f"macro_f1={report.macro_f1:.3f} majority={report.majority_class}@{report.majority_baseline_acc:.3f} "
+        f"lift={report.lift_over_majority:+.3f} unparsed={report.unparsed} truncated={report.truncated} "
+        f"llm_errors={report.llm_errors} kb_errors={report.kb_errors}/{report.kb_calls}"
     )
+    if report.repeats > 1:
+        typer.echo(
+            f"repeats={report.repeats} accuracy_mean={report.accuracy_mean:.3f}+-{report.accuracy_std:.3f} "
+            f"inter_run_agreement={report.inter_run_agreement:.3f} majority_vote_acc={report.majority_vote_accuracy:.3f}"
+        )
+    if report.contaminated:
+        typer.echo(f"WARNING: {report.arm_note}", err=True)
+    if report.kb_errors:
+        typer.echo(f"FAIL: {report.kb_errors} KB lookups failed; arm {arm} did not get its treatment.", err=True)
+        raise typer.Exit(KB_ERROR_EXIT)
 
 
-def _make_adapter(suite: str, engine: str, repo: Optional[Path], data: Optional[Path]) -> BenchmarkAdapter:
+@app.command("compare-arms")
+def compare_arms_cmd(
+    report_a: Path = typer.Argument(..., exists=True, dir_okay=False, help="Reference arm report JSON (trap-eval --out)."),
+    report_b: Path = typer.Argument(..., exists=True, dir_okay=False, help="Treatment arm report JSON."),
+    out: Optional[Path] = typer.Option(None, help="Write the comparison JSON here."),
+) -> None:
+    """Paired comparison of two trap-eval reports: discordant flips and exact McNemar p-value."""
+    a = TrapEvalReport.model_validate_json(report_a.read_text(encoding="utf-8"))
+    b = TrapEvalReport.model_validate_json(report_b.read_text(encoding="utf-8"))
+    try:
+        comparison = compare_arms(a, b)
+    except ValueError as exc:
+        typer.echo(f"cannot compare: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(comparison.model_dump_json(indent=2), encoding="utf-8")
+    _emit(comparison)
+
+
+def _make_adapter(suite: str, data: Optional[Path]) -> BenchmarkAdapter:
     if suite == "mock":
         return MockBenchmarkAdapter()
     if suite == "iso_bench":
-        from infer_climb.benchmarks.iso_bench import IsoBenchAdapter
-
-        return IsoBenchAdapter(engine=engine, repo_path=repo, jsonl_path=data)  # type: ignore[arg-type]
+        # Every turn would be an `error` at full LLM cost: the CLI cannot supply GPU measure hooks.
+        typer.echo(
+            "iso_bench needs measure/exactness hooks (GPU benchmarking); use the Python API "
+            "(IsoBenchAdapter(measure=..., exactness_fn=...)) instead of the CLI.",
+            err=True,
+        )
+        raise typer.Exit(2)
     if suite == "kernel_bench":
         from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter
 
@@ -196,20 +267,23 @@ def run(
     max_turns: int = typer.Option(5, help="Turns per task."),
     out: Path = typer.Option(Path("trajectories/run.jsonl"), help="Trajectory JSONL path (appended)."),
     model: str = typer.Option("mock", help="Model name; 'mock' runs offline."),
-    base_url: str = typer.Option(DEFAULT_BASE_URL, help="OpenAI-compatible base URL."),
-    api_key: Optional[str] = typer.Option(None, help="API key (default: FIREWORKS_API_KEY / OPENAI_API_KEY)."),
+    base_url: str = typer.Option(
+        DEFAULT_BASE_URL, help="OpenAI-compatible base URL (accounts/fireworks/* models default to Fireworks)."
+    ),
+    api_key: Optional[str] = typer.Option(None, help="API key (default: by host, FIREWORKS_API_KEY / OPENAI_API_KEY)."),
     aa_band: float = typer.Option(0.005, help="A/A noise band."),
+    max_tokens: int = typer.Option(DEFAULT_MAX_TOKENS, help="Max completion tokens per call."),
+    temperature: float = typer.Option(0.0, help="Sampling temperature."),
+    seed: Optional[int] = typer.Option(None, help="Sampling seed."),
     task_id: Optional[str] = typer.Option(None, help="Run only this task id."),
     use_lxe_kb: bool = typer.Option(False, "--use-lxe-kb", help="Give the model the lxe knowledge-base tool."),
     lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout (else the live API is used)."),
-    engine: str = typer.Option("vllm", help="ISO-Bench engine: vllm | sglang."),
-    repo: Optional[Path] = typer.Option(None, help="ISO-Bench engine git checkout."),
-    data: Optional[Path] = typer.Option(None, help="Local task JSONL (iso_bench) or problems dir (kernel_bench)."),
+    data: Optional[Path] = typer.Option(None, help="KernelBench problems dir (else the HF dataset)."),
     limit: Optional[int] = typer.Option(None, help="Run at most this many tasks."),
 ) -> None:
     """Run multi-turn hill-climbing episodes and append trajectories to --out."""
     _check_arm(arm)
-    adapter = _make_adapter(suite, engine, repo, data)
+    adapter = _make_adapter(suite, data)
     tasks = [t for t in adapter.list_tasks() if task_id is None or t.task_id == task_id]
     if limit is not None:
         tasks = tasks[:limit]
@@ -218,15 +292,30 @@ def run(
         raise typer.Exit(2)
     llm = _make_llm(model, base_url, api_key)
     kb = LxeKnowledgeBase(local_repo=lxe_repo) if use_lxe_kb else None
-    cfg = HillClimbConfig(arm=arm, max_turns=max_turns, aa_band=aa_band, use_lxe_kb=use_lxe_kb)  # type: ignore[arg-type]
+    cfg = HillClimbConfig(
+        arm=arm,  # type: ignore[arg-type]
+        max_turns=max_turns,
+        aa_band=aa_band,
+        use_lxe_kb=use_lxe_kb,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        seed=seed,
+    )
     logger = TrajectoryLogger(out)
+    kb_errors = 0
     for task in tasks:
         res = run_hill_climb(task, adapter, llm, cfg, kb=kb, logger=logger)
+        s = res["summary"]
+        kb_errors += s["kb_errors"]
         typer.echo(
             f"{task.task_id} arm={arm} speedup={res['best_speedup']:.4f}x kept={res['kept_turns']}/{max_turns} "
-            f"tokens={res['total_tokens']} dead={len(res['dead_list'])}"
+            f"tokens={res['total_tokens']} dead={len(res['dead_list'])} errors={s['outcomes'].get('error', 0)} "
+            f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']}"
         )
     typer.echo(f"trajectories -> {out}")
+    if kb_errors:
+        typer.echo(f"FAIL: {kb_errors} turns had KB lookup errors; see kb_error in {out}.", err=True)
+        raise typer.Exit(KB_ERROR_EXIT)
 
 
 if __name__ == "__main__":

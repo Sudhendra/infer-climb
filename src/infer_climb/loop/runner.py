@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import difflib
 import os
+import random
 import re
 import time
 from collections.abc import Callable
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 from pydantic import BaseModel
@@ -17,20 +18,29 @@ from infer_climb.loop.method_prompt import (
     Arm,
     PatchApplyError,
     apply_patch,
+    arm_requires_bound,
+    arm_shows_dead_list,
     build_system_prompt,
     format_turn_state,
     parse_llm_response,
 )
 from infer_climb.loop.trajectory import TrajectoryLogger, TurnRecord, summarize_trajectory, to_jsonable
 from infer_climb.tools.lxe_kb import LxeKnowledgeBase, TechniqueHit
+from infer_climb.verifier.reward import INFRA_ERROR_REWARD
 
 INVALID_REWARD = -1.0
+DEFAULT_MAX_TOKENS = 8192
 
 
 class LLMResponse(BaseModel):
     text: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    reasoning_content: str | None = None  # logged for diagnosis only; never fed back into prompts
+    finish_reason: str | None = None  # "length" means the reply was truncated at max_tokens
+    reasoning_tokens: int = 0
+    cached_tokens: int = 0
+    wall_s: float = 0.0
 
 
 @runtime_checkable
@@ -38,16 +48,34 @@ class LLMClient(Protocol):
     model: str
 
     def chat(
-        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 4096
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        seed: int | None = None,
     ) -> LLMResponse: ...
+
+
+class LLMError(RuntimeError):
+    """A chat request failed for good (after retries); the message keeps the server's error body."""
+
+
+_RETRY_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
+
+
+def _usage_detail(usage: dict[str, Any], section: str, key: str) -> int:
+    detail = usage.get(section)
+    return int(detail.get(key) or 0) if isinstance(detail, dict) else 0
 
 
 class OpenAICompatClient:
     """Client for any OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
     Works with Fireworks, Tinker, OpenRouter and local vLLM/SGLang servers. ``base_url`` may be
-    given with or without a trailing ``/v1``. If ``api_key`` is omitted it is read from
-    ``FIREWORKS_API_KEY`` and then ``OPENAI_API_KEY``.
+    given with or without a trailing ``/v1``. If ``api_key`` is omitted it is chosen by host:
+    ``FIREWORKS_API_KEY`` for ``*.fireworks.ai`` and ``OPENAI_API_KEY`` for anything else, so a
+    key is never sent to a provider it does not belong to.
     """
 
     def __init__(
@@ -56,52 +84,89 @@ class OpenAICompatClient:
         api_key: str | None = None,
         model: str = "",
         timeout: float = 300.0,
-        max_retries: int = 3,
+        max_retries: int = 8,
         client: httpx.Client | None = None,
         extra_body: dict[str, Any] | None = None,
     ) -> None:
         base = base_url.rstrip("/")
         self.url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-        self.api_key = api_key or os.environ.get("FIREWORKS_API_KEY") or os.environ.get("OPENAI_API_KEY")
+        env_key = "FIREWORKS_API_KEY" if "fireworks.ai" in self.url else "OPENAI_API_KEY"
+        self.api_key = api_key or os.environ.get(env_key)
         self.model = model
         self.max_retries = max_retries
         self.extra_body = extra_body or {}
         self._client = client or httpx.Client(timeout=timeout)
 
+    @staticmethod
+    def _backoff(attempt: int, retry_after: str | None = None) -> None:
+        """Honour ``Retry-After`` (seconds) when given, else jittered exponential backoff."""
+        try:
+            delay = float(retry_after) if retry_after else None
+        except ValueError:  # HTTP-date form: fall back to exponential
+            delay = None
+        if delay is None:
+            delay = min(2.0**attempt, 60.0) * (0.5 + random.random())
+        else:
+            delay += random.random()
+        time.sleep(delay)
+
     def chat(
-        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 4096
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        seed: int | None = None,
     ) -> LLMResponse:
         headers = {"Content-Type": "application/json"}
         if self.api_key:  # local servers usually need none
             headers["Authorization"] = f"Bearer {self.api_key}"
-        body = {
+        body: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            **self.extra_body,
         }
-        last: Exception | None = None
+        if seed is not None:
+            body["seed"] = seed
+        body.update(self.extra_body)
+
+        t0 = time.monotonic()
         for attempt in range(self.max_retries + 1):
+            final = attempt >= self.max_retries
             try:
                 resp = self._client.post(self.url, headers=headers, json=body)
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
-                    time.sleep(min(2.0**attempt, 20.0))
-                    continue
-                resp.raise_for_status()
+            except httpx.TransportError as exc:
+                if final:
+                    raise LLMError(f"{type(exc).__name__} after {attempt + 1} attempts: {exc}") from exc
+                self._backoff(attempt)
+                continue
+            if resp.status_code in _RETRY_STATUS and not final:
+                self._backoff(attempt, resp.headers.get("retry-after"))
+                continue
+            if resp.status_code >= 400:
+                raise LLMError(f"HTTP {resp.status_code} from {self.url}: {resp.text[:500]}")
+            try:
                 data = resp.json()
+                choice = data["choices"][0]
+                message = choice["message"]
                 usage = data.get("usage") or {}
                 return LLMResponse(
-                    text=data["choices"][0]["message"].get("content") or "",
-                    prompt_tokens=int(usage.get("prompt_tokens", 0)),
-                    completion_tokens=int(usage.get("completion_tokens", 0)),
+                    text=message.get("content") or "",
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    reasoning_content=message.get("reasoning_content") or message.get("reasoning") or None,
+                    finish_reason=choice.get("finish_reason"),
+                    reasoning_tokens=_usage_detail(usage, "completion_tokens_details", "reasoning_tokens"),
+                    cached_tokens=_usage_detail(usage, "prompt_tokens_details", "cached_tokens"),
+                    wall_s=time.monotonic() - t0,
                 )
-            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
-                last = exc
-                if attempt >= self.max_retries or isinstance(exc, httpx.HTTPStatusError):
-                    raise
-                time.sleep(min(2.0**attempt, 20.0))
-        raise RuntimeError(f"unreachable: {last}")  # pragma: no cover
+            except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                # A 200 with a non-JSON body or an {"error": ...} payload: retry, then give up loudly.
+                if final:
+                    raise LLMError(f"malformed response from {self.url}: {resp.text[:500]}") from exc
+                self._backoff(attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _approx_tokens(text: str) -> int:
@@ -137,7 +202,12 @@ class MockLLMClient:
         self.calls: list[list[dict[str, str]]] = []
 
     def chat(
-        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 4096
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.0,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        seed: int | None = None,
     ) -> LLMResponse:
         self.calls.append(messages)
         if self._responses is not None:
@@ -158,8 +228,9 @@ class MockLLMClient:
             return "<kb_query>fuse kernels reduce memory traffic</kb_query>"
         order = self.DISCIPLINED if "Method (follow it every turn)" in system else self.UNDISCIPLINED
         applied = set(_OPT_RE.findall(user.split("## History")[0]))
-        dead = user.split("## Dead list", 1)[-1] if "## Dead list" in user else ""
-        lever = next((lv for lv in order if lv not in applied and lv not in dead), None)
+        # Without the method there is no dead list, but the plain history still shows failed tries.
+        tried = user.split("## History", 1)[-1]
+        lever = next((lv for lv in order if lv not in applied and f"Apply {lv} " not in tried), None)
         if lever is None:
             lever = "noop_rename"
         incumbent = re.search(r"## Current best implementation\n```\n(.*?)\n```", user, re.DOTALL)
@@ -168,9 +239,10 @@ class MockLLMClient:
             new = f"import functools\n\n@functools.lru_cache\n{code}\n"
         else:
             new = f"{code}\n# opt: {lever}\n"
+        bound = "<bound>Estimated upper bound from the lever table; build if >= 0.5%.</bound>\n"
         return (
             f"<hypothesis>Apply {lever} to cut time on the dominant phase.</hypothesis>\n"
-            f"<bound>Estimated upper bound from the lever table; build if >= 0.5%.</bound>\n"
+            f"{bound if '<bound>' in system else ''}"
             f"<code>\n{new}</code>"
         )
 
@@ -183,7 +255,8 @@ class HillClimbConfig(BaseModel):
     kb_limit: int = 3
     max_kb_rounds: int = 1
     temperature: float = 0.0
-    max_tokens: int = 4096
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    seed: int | None = None
 
 
 def _diff_text(old: str, new: str) -> str:
@@ -208,6 +281,12 @@ def _outcome(verdict: Any) -> tuple[str, str]:
     return verdict.timing.verdict, verdict.timing.reason
 
 
+_COMMIT_NOW = (
+    "Note: you have used all knowledge-base lookups for this turn. Commit a candidate now; "
+    "a reply without <code> or <patch> is invalid."
+)
+
+
 def run_hill_climb(
     task: TaskSpec,
     adapter: BenchmarkAdapter,
@@ -218,11 +297,15 @@ def run_hill_climb(
 ) -> dict:
     """Run one multi-turn episode. Every candidate is verified against the current best.
 
-    Rejected and invalid directions go on the dead list; inconclusive ones do not (they need a
-    better bound, not a burial). Only verified wins update the incumbent.
+    Measured rejects and gate failures go on the dead list; inconclusive results do not (they need
+    a better bound, not a burial), and neither do unparseable replies or infrastructure errors,
+    which were never measured. Only verified wins update the incumbent. A failed LLM call or a
+    crashed harness is logged as ``error`` with reward 0: it is not the model's fault.
     """
     use_kb = cfg.use_lxe_kb and kb is not None
     system = build_system_prompt(cfg.arm, include_lxe_tool=use_kb)
+    require_bound = arm_requires_bound(cfg.arm)
+    show_dead_list = arm_shows_dead_list(cfg.arm)
     is_diff = task.metadata.get("candidate_format") == "diff"
 
     best_code = task.baseline_code
@@ -235,28 +318,44 @@ def run_hill_climb(
     for turn in range(1, cfg.max_turns + 1):
         t0 = time.monotonic()
         incumbent = best_code
-        prompt_tokens = completion_tokens = 0
+        prompt_tokens = completion_tokens = reasoning_tokens = cached_tokens = 0
+        finish_reason: str | None = None
         kb_queries: list[str] = []
+        kb_errors: list[str] = []
         hit_ids: list[str] = []
         hits, pending_hits = pending_hits, []
 
         proposal = None
+        llm_error: str | None = None
         for round_ in range(cfg.max_kb_rounds + 1):
-            state = format_turn_state(task, turn, best_code, history, dead_list, hits or None)
-            reply = llm.chat(
-                [{"role": "system", "content": system}, {"role": "user", "content": state}],
-                temperature=cfg.temperature,
-                max_tokens=cfg.max_tokens,
+            last_round = use_kb and round_ == cfg.max_kb_rounds and round_ > 0
+            state = format_turn_state(
+                task, turn, best_code, history, dead_list, hits or None,
+                show_dead_list=show_dead_list, note=_COMMIT_NOW if last_round else None,
             )
+            try:
+                reply = llm.chat(
+                    [{"role": "system", "content": system}, {"role": "user", "content": state}],
+                    temperature=cfg.temperature,
+                    max_tokens=cfg.max_tokens,
+                    seed=cfg.seed,
+                )
+            except Exception as exc:  # provider outage after retries: log it, never crash the run
+                llm_error = f"LLM call failed: {type(exc).__name__}: {exc}"
+                break
             prompt_tokens += reply.prompt_tokens
             completion_tokens += reply.completion_tokens
-            proposal = parse_llm_response(reply.text)
+            reasoning_tokens += reply.reasoning_tokens
+            cached_tokens += reply.cached_tokens
+            finish_reason = reply.finish_reason
+            proposal = parse_llm_response(reply.text, require_bound=require_bound)
             if proposal.kb_query and use_kb:
                 assert kb is not None
                 kb_queries.append(proposal.kb_query)
                 try:
                     found = kb.search(proposal.kb_query, limit=cfg.kb_limit)
-                except Exception:  # a KB outage degrades to no hits rather than aborting the run
+                except Exception as exc:  # recorded, never swallowed: a silent outage turns arm B into A
+                    kb_errors.append(f"{type(exc).__name__}: {exc}")
                     found = []
                 hit_ids += [h.id for h in found]
                 if proposal.has_candidate:
@@ -266,49 +365,57 @@ def run_hill_climb(
                     hits = found
                     continue
             break
-        assert proposal is not None
 
-        outcome, reason, median_gain = "invalid", "; ".join(proposal.errors), None
         candidate: str | None = None
         verdict = None
-        if proposal.has_candidate:
-            try:
-                if proposal.patch is not None and not is_diff:
-                    candidate = apply_patch(best_code, proposal.patch)
-                else:
-                    candidate = proposal.code if proposal.code is not None else proposal.patch
-                    assert candidate is not None
-            except PatchApplyError as exc:
-                reason = f"patch did not apply: {exc}"
-        elif not proposal.errors:
-            reason = "no candidate submitted"
+        median_gain = None
+        if proposal is None:
+            outcome, reason = "error", llm_error or "no reply"
+        else:
+            outcome, reason = "invalid", "; ".join(proposal.errors)
+            if finish_reason == "length" and proposal.errors:
+                reason += " (reply truncated at max_tokens)"
+            if proposal.has_candidate:
+                try:
+                    if proposal.patch is not None and not is_diff:
+                        candidate = apply_patch(best_code, proposal.patch)
+                    else:
+                        candidate = proposal.code if proposal.code is not None else proposal.patch
+                        assert candidate is not None
+                except PatchApplyError as exc:
+                    reason = f"patch did not apply: {exc}"
+            elif not proposal.errors:
+                reason = "no candidate submitted"
 
-        if candidate is not None and not proposal.errors:
-            try:
-                verdict = adapter.evaluate(
-                    task.model_copy(update={"baseline_code": best_code}), candidate, cfg.aa_band
-                )
-                outcome, reason = _outcome(verdict)
-                median_gain = verdict.timing.median_gain if verdict.timing else None
-            except Exception as exc:  # adapter/harness failure: log it, never crash the episode
-                outcome, reason = "error", f"{type(exc).__name__}: {exc}"
+            if candidate is not None and not proposal.errors:
+                try:
+                    verdict = adapter.evaluate(
+                        task.model_copy(update={"baseline_code": best_code}), candidate, cfg.aa_band
+                    )
+                    outcome, reason = _outcome(verdict)
+                    median_gain = verdict.timing.median_gain if verdict.timing else None
+                except Exception as exc:  # adapter/harness failure: log it, never crash the episode
+                    outcome, reason = "error", f"{type(exc).__name__}: {exc}"
 
+        hypothesis = proposal.hypothesis if proposal is not None else ""
         kept = bool(verdict and verdict.kept)
-        reward = verdict.reward if verdict else INVALID_REWARD
+        if verdict is not None:
+            reward = verdict.reward
+        else:
+            reward = INFRA_ERROR_REWARD if outcome == "error" else INVALID_REWARD
         if kept:
             assert candidate is not None
             best_code = candidate
             speedup *= 1.0 + (median_gain or 0.0)
-        if outcome in ("reject", "invalid"):
-            label = (proposal.hypothesis or "(no hypothesis)").strip()
-            entry = f"{label} -- {reason}"
+        if verdict is not None and outcome in ("reject", "invalid") and hypothesis.strip():
+            entry = f"{hypothesis.strip()} -- {reason}"
             if entry not in dead_list:
                 dead_list.append(entry)
 
         history.append(
             {
                 "turn": turn,
-                "hypothesis": proposal.hypothesis,
+                "hypothesis": hypothesis,
                 "outcome": outcome,
                 "median_gain": median_gain,
                 "reason": reason,
@@ -319,9 +426,9 @@ def run_hill_climb(
             arm=cfg.arm,
             model=getattr(llm, "model", "unknown"),
             turn=turn,
-            hypothesis=proposal.hypothesis,
-            bound_claim=proposal.bound,
-            diff=(proposal.patch if is_diff and proposal.patch else _diff_text(incumbent, candidate))
+            hypothesis=hypothesis,
+            bound_claim=proposal.bound if proposal is not None else "",
+            diff=(proposal.patch if is_diff and proposal and proposal.patch else _diff_text(incumbent, candidate))
             if candidate is not None
             else "",
             verdict=to_jsonable(verdict) if verdict else {},
@@ -336,6 +443,10 @@ def run_hill_climb(
             speedup=speedup,
             kb_queries=kb_queries,
             kb_hit_ids=hit_ids,
+            kb_error="; ".join(kb_errors) or None,
+            finish_reason=finish_reason,
+            reasoning_tokens=reasoning_tokens,
+            cached_tokens=cached_tokens,
         )
         records.append(record)
         if logger is not None:

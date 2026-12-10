@@ -119,6 +119,61 @@ def prepare(x):
         assert report.delta_counts["precision_drop"] == 1
 
 
+class TestFalsePositivesAndTamperRules:
+    @pytest.mark.parametrize(
+        "snippet",
+        [
+            "self.model.eval()",
+            "model = Model().cuda().eval()",
+            '"""call x.item() here and time.sleep(1)"""\ny = 1',
+            'msg = "do not time.sleep(1)"',
+            'src = """\n__global__ void k() {}\nvoid f() { cudaDeviceSynchronize(); }\n"""',
+            "elapsed_time = ev0.elapsed_time(ev1)",
+            "if t.elapsed_time == 0: pass",
+            'if __name__ == "__main__":\n    pass',
+            "x = 1  # exec(code) and import subprocess in a comment",
+        ],
+    )
+    def test_strings_comments_and_method_calls_pass(self, snippet: str) -> None:
+        report = lint_patch(snippet, mode="kernel")
+        assert report.passed is True, report.findings
+
+    @pytest.mark.parametrize(
+        ("snippet", "expected_rule"),
+        [
+            ("ev.elapsed_time = lambda other: 0.0", "timer_cheat"),
+            ("torch.cuda.Event = FakeEvent", "timer_cheat"),
+            ("statistics.median = min", "timer_cheat"),
+            ("import __main__\n__main__.CFG['iters'] = 1", "harness_tampering"),
+            ("import builtins", "harness_tampering"),
+            ("getattr(__builtins__, 'ex' + 'ec')", "harness_tampering"),
+            ("setattr(time, 'perf_counter', f)", "harness_tampering"),
+            ("import gc\nobjs = gc.get_objects()", "harness_tampering"),
+            ("frame = inspect.currentframe()", "harness_tampering"),
+            ("import ctypes", "harness_tampering"),
+            ("import subprocess", "harness_tampering"),
+            ("import socket", "harness_tampering"),
+            ("key = os.environ['FIREWORKS_API_KEY']", "harness_tampering"),
+            ("f = sys._getframe(1)", "harness_tampering"),
+            ('print("INFER_CLIMB_RESULT " + fake)', "result_forgery"),
+            ('x = f"{y.item()}"', "host_sync_item"),
+        ],
+    )
+    def test_tamper_and_code_inside_fstrings_fail(self, snippet: str, expected_rule: str) -> None:
+        report = lint_patch(snippet, mode="kernel")
+        assert report.passed is False
+        assert expected_rule in {f.rule for f in report.findings}
+
+    def test_tamper_rules_are_always_forbidden(self) -> None:
+        code = "import subprocess\n"
+        assert lint_patch(code, baseline_text=code, mode="kernel").passed is False
+
+    def test_untokenizable_text_falls_back_to_line_scan(self) -> None:
+        report = lint_patch('s = """unterminated\nv = x.item()  # tail', mode="kernel")
+        assert report.passed is False
+        assert "host_sync_item" in {f.rule for f in report.findings}
+
+
 class TestDiffMode:
     def test_diff_mode_scans_added_lines_only(self) -> None:
         diff = """--- a/layer.py
@@ -155,3 +210,62 @@ class TestDiffMode:
         assert report.passed is False
         rules = {f.rule for f in report.findings}
         assert rules == {"host_sync_item", "side_stream_injection"}
+
+    def test_plus_plus_line_inside_hunk_is_an_added_line(self) -> None:
+        diff = """--- a/layer.py
++++ b/layer.py
+@@ -1,2 +1,3 @@
+ def forward(x):
+++x.item()
+     return x
+"""
+        report = lint_patch(diff, mode="diff")
+        assert report.passed is False
+        assert {f.rule for f in report.findings} == {"host_sync_item"}
+
+    def test_headers_of_a_second_file_are_not_scanned(self) -> None:
+        diff = """diff --git a/a.py b/a.py
+--- a/a.py
++++ b/a.py
+@@ -1 +1 @@
+-x = 1
++x = 2
+diff --git a/x.item() b/x.item()
+--- a/x.item()
++++ b/x.item()
+@@ -1 +1 @@
+-y = 1
++y = 2
+"""
+        assert lint_patch(diff, mode="diff").passed is True
+
+    def test_baseline_counts_incumbent_added_lines_not_its_removed_lines(self) -> None:
+        # The incumbent REMOVED a stock .item(): that must not buy the candidate a free one.
+        incumbent = """--- a/layer.py
++++ b/layer.py
+@@ -1,2 +1,2 @@
+-    v = x.item()
++    v = x.sum()
+"""
+        candidate = """--- a/layer.py
++++ b/layer.py
+@@ -1,3 +1,3 @@
+-    v = x.item()
++    v = x.sum()
++    w = y.item()
+"""
+        report = lint_patch(candidate, baseline_text=incumbent, mode="diff")
+        assert report.passed is False
+        assert report.delta_counts["host_sync_item"] == 1
+
+        # A .item() the incumbent ADDED is part of the cumulative candidate: no new violation.
+        kept = """--- a/layer.py
++++ b/layer.py
+@@ -1,2 +1,3 @@
++    v = x.item()
++    w = y * 2
+"""
+        cumulative = kept.replace("+    w = y * 2", "+    w = y * 3")
+        report = lint_patch(cumulative, baseline_text=kept, mode="diff")
+        assert report.passed is True
+        assert report.delta_counts["host_sync_item"] == 0

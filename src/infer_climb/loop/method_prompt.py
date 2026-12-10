@@ -4,7 +4,9 @@ The four experimental arms differ ONLY in what the system prompt (and tools) giv
 the model; the response format and the verifier are identical across arms so that
 any difference in outcome is attributable to the arm, not to the harness.
 
-* ``A_base``        -- control: task rules + response format, no method, no KB.
+* ``A_base``        -- control: task rules + response format, no method, no KB. It is not
+                       asked for a ``<bound>`` and is not shown the dead list, since both
+                       are steps of the method under test.
 * ``B_lxe_method``  -- the explicit optimization method (bound -> build -> paired
                        A/B -> keep/revert + dead list) and, optionally, the lxe
                        inference-optimization knowledge base as a lookup tool.
@@ -43,7 +45,7 @@ Rules of the task:
   reference performs. A static lint rejects such patches outright.
 - Memory use must stay within the gate of the stock implementation."""
 
-_METHOD = """\
+METHOD = """\
 Method (follow it every turn):
 1. Model the metric first. Know which phase dominates the time and what one unit saved there is worth.
 2. Bound every lever BEFORE building it: the cheapest arithmetic or measurement that would show the
@@ -74,11 +76,12 @@ candidate, the matching techniques are returned to you before you must commit to
 send it together with a candidate, the matches are shown on the next turn. Treat techniques as
 hypotheses to bound, not as guaranteed wins: applicability depends on the engine and hardware."""
 
+_BOUND_LINE = "<bound>Upper bound on the gain with the arithmetic, and the decision rule you applied.</bound>\n"
+
 _FORMAT = """\
 Response format (strict). Reply with exactly these tags and nothing after them:
 <hypothesis>The single lever and the mechanism by which it saves time.</hypothesis>
-<bound>Upper bound on the gain with the arithmetic, and the decision rule you applied.</bound>
-<code>
+__BOUND__<code>
 The complete replacement implementation.
 </code>
 
@@ -93,7 +96,7 @@ For repository tasks (the state says `candidate format: diff`) <patch> must inst
 unified diff against the base commit that `git apply` accepts, including all previously kept changes.
 
 Send exactly one of <code> or <patch>. Alternatively the whole reply may be a single JSON object
-with the string keys "hypothesis", "bound", and "code" or "patch"."""
+with the string keys "hypothesis", __BOUND_KEY__and "code" or "patch"."""
 
 _FORMAT_KB_LINE = (
     '\nOptional, before the candidate: <kb_query>search phrase</kb_query> (JSON key "kb_query").'
@@ -110,15 +113,29 @@ def build_system_prompt(arm: Arm, include_lxe_tool: bool = False) -> str:
         raise ValueError(f"unknown arm {arm!r}; expected one of {', '.join(ARMS)}")
     parts = [_ROLE, _RULES]
     if arm == "B_lxe_method":
-        parts.append(_METHOD)
+        parts.append(METHOD)
     elif arm == "C_baked":
         parts.append(_COMPACT)
     elif arm == "D_rl":
         parts.extend([_COMPACT, _RL_REWARD])
     if include_lxe_tool:
         parts.append(_KB_TOOL)
-    parts.append(_FORMAT + (_FORMAT_KB_LINE if include_lxe_tool else ""))
+    bound = arm_requires_bound(arm)
+    fmt = _FORMAT.replace("__BOUND__", _BOUND_LINE if bound else "").replace(
+        "__BOUND_KEY__", '"bound", ' if bound else ""
+    )
+    parts.append(fmt + (_FORMAT_KB_LINE if include_lxe_tool else ""))
     return "\n\n".join(parts)
+
+
+def arm_requires_bound(arm: str) -> bool:
+    """Bounding is method step 2, so the ``A_base`` control is neither asked for nor graded on it."""
+    return arm != "A_base"
+
+
+def arm_shows_dead_list(arm: str) -> bool:
+    """The dead list is method step 6; the ``A_base`` control sees only its plain history."""
+    return arm != "A_base"
 
 
 def _fmt_gain(gain: Any) -> str:
@@ -132,11 +149,15 @@ def format_turn_state(
     history: list[dict],
     dead_list: list[str],
     kb_hits: list[TechniqueHit] | None = None,
+    show_dead_list: bool = True,
+    note: str | None = None,
 ) -> str:
     """Render the user message for one turn: task, incumbent, history, dead list, KB hits.
 
     ``history`` entries are dicts with ``turn``, ``hypothesis``, ``outcome``
     (keep / reject / inconclusive / invalid / error), ``median_gain`` and ``reason``.
+    ``show_dead_list=False`` omits the dead-list section (the ``A_base`` control).
+    ``note`` is appended just before the closing instruction.
     """
     is_diff = task.metadata.get("candidate_format") == "diff"
     direction = "higher is better" if task.higher_is_better else "lower is better"
@@ -173,8 +194,9 @@ def format_turn_state(
     else:
         lines.append("(no turns yet)")
 
-    lines += ["", "## Dead list (measured dead ends; do not re-propose without saying what changed)"]
-    lines += [f"- {d}" for d in dead_list] if dead_list else ["(empty)"]
+    if show_dead_list:
+        lines += ["", "## Dead list (measured dead ends; do not re-propose without saying what changed)"]
+        lines += [f"- {d}" for d in dead_list] if dead_list else ["(empty)"]
 
     if kb_hits:
         lines += ["", "## Knowledge base hits"]
@@ -185,6 +207,8 @@ def format_turn_state(
             if hit.body:
                 lines.append("  " + hit.body.strip().replace("\n", "\n  "))
 
+    if note:
+        lines += ["", note]
     lines += ["", "Propose the next single change in the required response format."]
     return "\n".join(lines)
 
@@ -216,6 +240,8 @@ class PatchApplyError(ValueError):
 
 
 _THINK_RE = re.compile(r"<think(?:ing)?>.*?</think(?:ing)?>", re.DOTALL | re.IGNORECASE)
+# A reasoning block cut off by max_tokens never closes: drop it through to the end of the text.
+_OPEN_THINK_RE = re.compile(r"<think(?:ing)?>.*\Z", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"\A\s*```[\w+-]*[ \t]*\n(.*?)\n?```\s*\Z", re.DOTALL)
 _EDIT_BLOCK_RE = re.compile(
     r"^<{7} SEARCH[ \t]*\n(.*?)^={7}[ \t]*\n(.*?)^>{7} REPLACE[ \t]*$",
@@ -224,8 +250,11 @@ _EDIT_BLOCK_RE = re.compile(
 
 
 def strip_reasoning(text: str) -> str:
-    """Drop ``<think>`` blocks emitted by reasoning models before parsing."""
-    return _THINK_RE.sub("", text)
+    """Drop ``<think>`` blocks emitted by reasoning models, closed or truncated, before parsing.
+
+    Draft answers inside an unfinished reasoning block must never be scored as the reply.
+    """
+    return _OPEN_THINK_RE.sub("", _THINK_RE.sub("", text))
 
 
 def _strip_fence(text: str) -> str:
@@ -271,11 +300,12 @@ def _parse_json_reply(text: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
-def parse_llm_response(text: str) -> ParsedProposal:
+def parse_llm_response(text: str, require_bound: bool = True) -> ParsedProposal:
     """Parse an XML-tagged or JSON reply. Never raises; problems land in ``errors``.
 
-    A reply is valid when it has a hypothesis, a bound, and either exactly one
-    candidate (``code`` or ``patch``) or, as a pure lookup request, a ``kb_query``.
+    A reply is valid when it has a hypothesis, a bound (unless ``require_bound`` is
+    False, as for the ``A_base`` control), and either exactly one candidate (``code``
+    or ``patch``) or, as a pure lookup request, a ``kb_query``.
     """
     text = strip_reasoning(text or "")
     data = _parse_json_reply(text)
@@ -298,7 +328,7 @@ def parse_llm_response(text: str) -> ParsedProposal:
 
     if not proposal.hypothesis:
         proposal.errors.append("missing <hypothesis>")
-    if not proposal.bound:
+    if require_bound and not proposal.bound:
         proposal.errors.append("missing <bound>")
     if proposal.code is not None and proposal.patch is not None:
         proposal.errors.append("both <code> and <patch> given; send exactly one")

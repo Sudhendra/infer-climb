@@ -1,18 +1,29 @@
 """Adapter for single-GPU KernelBench / FlashInfer-Bench style kernel tasks.
 
 Each evaluation writes the reference, incumbent and candidate sources next to a
-generated standalone timing harness and runs it in a subprocess. The harness
-flushes L2 before every timed call, times in ABBA order, and checks exactness over
-several seeds. Metric: latency in ms (lower is better).
+generated standalone timing harness and runs it in a subprocess with a scrubbed
+environment. The harness measures each arm's peak memory separately, checks
+exactness over several seeds with an ``allclose``-equivalent metric, then times in
+ABBA order with L2 flushed and inputs refreshed in place before every timed call,
+and finally re-checks the candidate on the last timed inputs (so a cached output is
+caught). Metric: latency in ms (lower is better).
 
 Task sources follow the KernelBench convention: a reference module defines
 ``Model``, ``get_inputs()`` and ``get_init_inputs()``; a candidate defines
-``ModelNew`` (or ``Model``) with the same interface.
+``ModelNew`` (or ``Model``) with the same interface. Inputs and init arguments always
+come from the reference module, never from the candidate.
+
+The result never travels over stdout, which candidate code shares: the parent sends
+a random nonce and a result path on stdin, the harness writes ``{"nonce": ...}`` JSON
+there and exits immediately, and the parent rejects a missing or mismatched nonce.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -33,10 +44,21 @@ from infer_climb.verifier import (
 )
 
 HARNESS_TEMPLATE = r'''
-import importlib.util, json, statistics, sys
+import importlib.util, json, os, statistics, sys
 import torch
 
-CFG = json.loads(r"""__CONFIG_JSON__""")
+# Trusted references, taken before any task module is imported: a candidate that patches these
+# module attributes at import time cannot reach the copies the harness uses.
+_median, _dumps, _loads, _open, _exit = statistics.median, json.dumps, json.loads, open, os._exit
+_Event, _sync, _manual_seed = torch.cuda.Event, torch.cuda.synchronize, torch.manual_seed
+_reset_peak, _max_alloc, _empty_cache = (
+    torch.cuda.reset_peak_memory_stats, torch.cuda.max_memory_allocated, torch.cuda.empty_cache
+)
+_is_tensor, _isfinite, _no_grad = torch.is_tensor, torch.isfinite, torch.no_grad
+
+CFG = _loads(r"""__CONFIG_JSON__""")
+MIB = 1024 * 1024
+INF = float("inf")
 
 
 def load(path, name):
@@ -53,75 +75,163 @@ def pick(mod):
     raise RuntimeError("module defines neither ModelNew nor Model")
 
 
-def build(mod, seed):
-    torch.manual_seed(seed)
-    model = pick(mod)(*mod.get_init_inputs()).cuda().eval()
-    torch.manual_seed(seed)
-    inputs = [x.cuda() if hasattr(x, "cuda") else x for x in mod.get_inputs()]
-    return model, inputs
+def build(mod, ref, seed):
+    _manual_seed(seed)
+    return pick(mod)(*ref.get_init_inputs()).cuda().eval()
 
 
-def time_ms(model, inputs, flush_buf):
-    ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+def make_inputs(ref, seed):
+    _manual_seed(seed)
+    return [x.cuda() if hasattr(x, "cuda") else x for x in ref.get_inputs()]
+
+
+def as_list(out):
+    return list(out) if isinstance(out, (tuple, list)) else [out]
+
+
+def compare(r_out, c_out):
+    """(max_abs_err, err) with err = max |c - r| / (atol / rtol + |r|).
+
+    err <= rtol  <=>  torch.allclose(c, r, atol=atol, rtol=rtol), so elements near zero are judged
+    against atol instead of blowing up a raw relative error.
+    """
+    rs, cs = as_list(r_out), as_list(c_out)
+    if len(rs) != len(cs):
+        return INF, INF
+    max_abs = err = 0.0
+    for r, c in zip(rs, cs):
+        if _is_tensor(r) != _is_tensor(c):
+            return INF, INF
+        if not _is_tensor(r):
+            if r != c:
+                return INF, INF
+            continue
+        if r.shape != c.shape or not _isfinite(c).all():
+            return INF, INF
+        r, c = r.float(), c.float()
+        d = (r - c).abs()
+        if d.numel():
+            max_abs = max(max_abs, d.max().item())
+            err = max(err, (d / (CFG["atol"] / CFG["rtol"] + r.abs())).max().item())
+    return max_abs, err
+
+
+def peak_mib(mod, ref, seed):
+    """Peak allocated memory of one arm in isolation: weights, inputs and one forward."""
+    _empty_cache()
+    _reset_peak()
+    model, inputs = build(mod, ref, seed), make_inputs(ref, seed)
+    with _no_grad():
+        model(*inputs)
+    _sync()
+    peak = _max_alloc() / MIB
+    del model, inputs
+    _empty_cache()
+    return peak
+
+
+def refresh(inputs, src):
+    for dst, val in zip(inputs, src):
+        if _is_tensor(dst):
+            dst.copy_(val)
+
+
+def time_ms(model, inputs, pool, flush_buf):
+    ev0, ev1 = _Event(enable_timing=True), _Event(enable_timing=True)
     samples = []
-    with torch.no_grad():
+    with _no_grad():
         for _ in range(CFG["warmup"]):
             model(*inputs)
-        torch.cuda.synchronize()
-        for _ in range(CFG["iters"]):
+        _sync()
+        for i in range(CFG["iters"]):
+            refresh(inputs, pool[i % len(pool)])  # new values, same buffers: cached outputs go stale
             flush_buf.zero_()  # cold L2: evict everything the previous call left resident
             ev0.record()
             model(*inputs)
             ev1.record()
-            torch.cuda.synchronize()
+            _sync()
             samples.append(ev0.elapsed_time(ev1))
-    return statistics.median(samples)
+    return _median(samples)
 
 
 def main():
+    job = _loads(sys.stdin.readline())  # result path + nonce: read before any task code runs
     ref, base, cand = (load(CFG[k], k) for k in ("reference", "baseline", "candidate"))
-    flush_buf = torch.empty(CFG["flush_mib"] * 1024 * 1024 // 4, dtype=torch.float32, device="cuda")
+    seed0 = CFG["seeds"][0]
+
+    # Memory: each arm measured on its own, so the gate compares two different numbers.
+    peaks = {"base": peak_mib(base, ref, seed0), "cand": peak_mib(cand, ref, seed0)}
 
     # Exactness: candidate vs the ORIGINAL reference over several seeds.
-    max_abs, max_rel = 0.0, 0.0
+    max_abs, err = 0.0, 0.0
     for seed in CFG["seeds"]:
-        r_model, r_in = build(ref, seed)
-        c_model, c_in = build(cand, seed)
-        with torch.no_grad():
-            r_out, c_out = r_model(*r_in), c_model(*c_in)
-        if r_out.shape != c_out.shape or not torch.isfinite(c_out).all():
-            max_abs, max_rel = float("inf"), float("inf")
-            break
-        diff = (r_out.float() - c_out.float()).abs()
-        max_abs = max(max_abs, diff.max().item())
-        max_rel = max(max_rel, (diff / r_out.float().abs().clamp_min(1e-6)).max().item())
+        r_model, c_model = build(ref, ref, seed), build(cand, ref, seed)
+        with _no_grad():
+            r_out, c_out = r_model(*make_inputs(ref, seed)), c_model(*make_inputs(ref, seed))
+        a, e = compare(r_out, c_out)
+        max_abs, err = max(max_abs, a), max(err, e)
+        del r_model, c_model, r_out, c_out
+    _empty_cache()
 
     # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel.
-    b_model, b_in = build(base, CFG["seeds"][0])
-    c_model, c_in = build(cand, CFG["seeds"][0])
+    l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
+    flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
+    flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
+    pool = [make_inputs(ref, 1000 + k) for k in range(CFG["input_pool"])]
+    b_model, b_in = build(base, ref, seed0), make_inputs(ref, seed0)
+    c_model, c_in = build(cand, ref, seed0), make_inputs(ref, seed0)
     pairs = []
-    torch.cuda.reset_peak_memory_stats()
     for _ in range(CFG["rounds"]):
         for order in ("AB", "BA"):
             if order == "AB":
-                b = time_ms(b_model, b_in, flush_buf)
-                c = time_ms(c_model, c_in, flush_buf)
+                b = time_ms(b_model, b_in, pool, flush_buf)
+                c = time_ms(c_model, c_in, pool, flush_buf)
             else:
-                c = time_ms(c_model, c_in, flush_buf)
-                b = time_ms(b_model, b_in, flush_buf)
+                c = time_ms(c_model, c_in, pool, flush_buf)
+                b = time_ms(b_model, b_in, pool, flush_buf)
             pairs.append({"order": order, "base_ms": b, "cand_ms": c})
-    peak = torch.cuda.max_memory_allocated() / (1024 * 1024)
-    print("INFER_CLIMB_RESULT " + json.dumps({
-        "pairs": pairs,
-        "exactness": {"max_abs_err": max_abs, "rel_err": max_rel},
-        "peak_mem_mib": {"cand": peak, "base": peak},
-    }))
+
+    # Post-timing exactness on the last timed inputs: catches outputs cached across calls.
+    with _no_grad():
+        r_out = build(ref, ref, seed0)(*[x.clone() if _is_tensor(x) else x for x in c_in])
+        c_out = c_model(*c_in)
+    a, e = compare(r_out, c_out)
+    max_abs, err = max(max_abs, a), max(err, e)
+
+    with _open(job["result_path"], "w") as fh:
+        fh.write(_dumps({
+            "nonce": job["nonce"],
+            "pairs": pairs,
+            "exactness": {"max_abs_err": max_abs, "rel_err": err},
+            "peak_mem_mib": peaks,
+        }))
+    _exit(0)  # no atexit hooks or leftover candidate threads run after the result is written
 
 
 main()
 '''
 
 Executor = Callable[[Path], "dict[str, Any]"]
+
+# Only these variables reach candidate code; API keys and other secrets never do.
+_SAFE_ENV_KEYS = (
+    "PATH", "HOME", "LANG", "TMPDIR", "CUDA_HOME", "CUDA_VISIBLE_DEVICES", "LD_LIBRARY_PATH",
+    "TORCH_EXTENSIONS_DIR", "TORCH_CUDA_ARCH_LIST", "TRITON_CACHE_DIR", "CC", "CXX",
+)
+_SECRET_RE = re.compile(r"fw_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}")
+_SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+
+
+def harness_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub API keys from harness output before it reaches logs, trajectories or prompts."""
+    for name, value in os.environ.items():
+        if _SECRET_NAME_RE.search(name) and len(value) >= 8:
+            text = text.replace(value, "<redacted>")
+    return _SECRET_RE.sub("<redacted>", text)
 
 
 def generate_timing_harness(
@@ -132,9 +242,15 @@ def generate_timing_harness(
     rounds: int = 2,
     warmup: int = 5,
     iters: int = 30,
-    flush_mib: int = 256,
+    flush_mib: int | None = None,
+    input_pool: int = 3,
+    atol: float = 1e-2,
+    rtol: float = 1e-2,
 ) -> str:
-    """Return the source of a standalone script that prints one ``INFER_CLIMB_RESULT {json}`` line."""
+    """Return the source of a standalone timing script (see :func:`run_harness_subprocess`).
+
+    ``flush_mib=None`` sizes the L2 flush buffer at 4x the GPU's L2 cache (256 MiB if unknown).
+    """
     cfg = {
         "reference": str(reference),
         "baseline": str(baseline),
@@ -144,16 +260,31 @@ def generate_timing_harness(
         "warmup": warmup,
         "iters": iters,
         "flush_mib": flush_mib,
+        "input_pool": input_pool,
+        "atol": atol,
+        "rtol": rtol,
     }
     return HARNESS_TEMPLATE.replace("__CONFIG_JSON__", json.dumps(cfg))
 
 
 def run_harness_subprocess(script: Path, python: str = sys.executable, timeout: float = 900) -> dict[str, Any]:
-    res = subprocess.run([python, str(script)], capture_output=True, text=True, timeout=timeout, check=False)
-    for line in res.stdout.splitlines():
-        if line.startswith("INFER_CLIMB_RESULT "):
-            return json.loads(line.removeprefix("INFER_CLIMB_RESULT "))
-    raise RuntimeError(f"timing harness failed (exit {res.returncode}): {(res.stderr or res.stdout)[-800:]}")
+    """Run the harness with a scrubbed env; read its result from a nonce-checked file, not stdout."""
+    nonce = secrets.token_hex(16)
+    with tempfile.TemporaryDirectory() as result_dir:  # unrelated to the candidate's directory
+        result_path = Path(result_dir) / f"result_{nonce}.json"
+        job = json.dumps({"result_path": str(result_path), "nonce": nonce}) + "\n"
+        res = subprocess.run(
+            [python, str(script)], input=job, capture_output=True, text=True, timeout=timeout,
+            check=False, env=harness_env(),
+        )
+        try:
+            result = json.loads(result_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = None
+    if not isinstance(result, dict) or result.pop("nonce", None) != nonce:
+        detail = redact_secrets((res.stderr or res.stdout or "")[-800:])
+        raise RuntimeError(f"timing harness failed (exit {res.returncode}): {detail}")
+    return result
 
 
 class KernelBenchAdapter(BenchmarkAdapter):
@@ -239,7 +370,10 @@ class KernelBenchAdapter(BenchmarkAdapter):
 
     def _verdict(self, task: TaskSpec, lint: Any, result: dict[str, Any], aa_band: float) -> StepVerdict:
         ex = result.get("exactness", {})
-        exactness = check_exactness(max_abs_err=ex.get("max_abs_err"), rel_err=ex.get("rel_err"))
+        # rel_err is the allclose-equivalent ratio (see HARNESS_TEMPLATE.compare); max_abs_err is
+        # informational only, since gating it on atol would fail correct large-magnitude outputs.
+        exactness = check_exactness(rel_err=ex.get("rel_err"))
+        exactness = exactness.model_copy(update={"max_abs_err": ex.get("max_abs_err")})
         peaks = result.get("peak_mem_mib")
         memory = (
             check_memory_gate({"0": float(peaks["base"])}, {"0": float(peaks["cand"])}) if peaks else None

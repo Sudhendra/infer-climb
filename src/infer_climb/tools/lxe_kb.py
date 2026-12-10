@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Iterable
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -14,6 +16,15 @@ from pydantic import BaseModel, Field
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
 _NESTED_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*\s*:")
+_MAPPING_ITEM_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(?:\s+(.*))?$")
+
+# Dropped from queries so a natural-language sentence does not OR-match on filler words.
+_STOPWORDS = frozenset(
+    "a an and are as at be because been but by can do does for from has have if in into is it its "
+    "may more most no not of on or our so than that the their then there these this those to was we "
+    "were when which while will with without would".split()
+)
+
 
 
 class TechniqueHit(BaseModel):
@@ -22,6 +33,7 @@ class TechniqueHit(BaseModel):
     category: str
     summary: str
     hardware: list[str] = Field(default_factory=list)
+    projects: list[str] = Field(default_factory=list)
     source: str
     body: str | None = None
 
@@ -53,6 +65,7 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
 
     data: dict[str, Any] = {}
     current_key: str | None = None
+    last_field = ""
     is_list = False
     is_block_scalar = False
 
@@ -89,10 +102,26 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
                 if not isinstance(data.get(current_key), list):
                     data[current_key] = []
                 is_list = True
-                data[current_key].append(_unquote(stripped[2:].strip()))
+                item = stripped[2:].strip()
+                m = _MAPPING_ITEM_RE.match(item)
+                if m:  # list of mappings, e.g. "- project: muse-kernel"
+                    last_field = m.group(1)
+                    data[current_key].append({last_field: m.group(2) or ""})
+                else:
+                    data[current_key].append(_unquote(item))
             elif is_list:
-                if indent > 2 and not _NESTED_KEY_RE.match(stripped) and data[current_key]:
-                    data[current_key][-1] = f"{data[current_key][-1]} {stripped}"
+                items = data[current_key]
+                if indent <= 2 or not items:
+                    continue
+                if isinstance(items[-1], dict):
+                    m = _MAPPING_ITEM_RE.match(stripped)
+                    if m:
+                        last_field = m.group(1)
+                        items[-1][last_field] = m.group(2) or ""
+                    elif items[-1].get(last_field):
+                        items[-1][last_field] = f"{items[-1][last_field]} {stripped}"
+                elif not _NESTED_KEY_RE.match(stripped):
+                    items[-1] = f"{items[-1]} {stripped}"
             else:
                 if not is_block_scalar and data[current_key] == "" and _NESTED_KEY_RE.match(stripped):
                     # Nested mapping (e.g., lineage: {origin: ...}); skip.
@@ -106,12 +135,38 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     for k, v in list(data.items()):
         if isinstance(v, str):
             data[k] = _unquote(v)
+        elif isinstance(v, list):
+            data[k] = [
+                {f: _unquote(x) for f, x in item.items()} if isinstance(item, dict) else item for item in v
+            ]
 
     return data, body
 
 
 def _tokenize(query: str) -> list[str]:
-    return [tok.lower() for tok in _TOKEN_RE.findall(query) if tok]
+    """Lowercased search terms with stopwords removed (order kept, duplicates dropped)."""
+    terms = (tok.lower() for tok in _TOKEN_RE.findall(query))
+    return list(dict.fromkeys(t for t in terms if t not in _STOPWORDS))
+
+
+def _project_names(raw: Any) -> list[str]:
+    """Project names from a ``projects`` value: a list of ``{"project": ...}`` mappings or of strings."""
+    if not isinstance(raw, list):
+        return []
+    names = []
+    for item in raw:
+        name = item.get("project") if isinstance(item, dict) else item
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return list(dict.fromkeys(names))
+
+
+def _excluded(hit: TechniqueHit, exclude_ids: frozenset[str], exclude_projects: frozenset[str]) -> bool:
+    return hit.id in exclude_ids or not exclude_projects.isdisjoint(hit.projects)
+
+
+def _placeholders(values: Iterable[Any]) -> str:
+    return ", ".join("?" for _ in values)
 
 
 class LxeKnowledgeBase:
@@ -129,12 +184,17 @@ class LxeKnowledgeBase:
         api_base: str = "https://inference-optimization.lxe.co/api",
         timeout: float = 10.0,
         http_client: httpx.Client | None = None,
+        exclude_ids: set[str] | frozenset[str] | None = None,
+        exclude_projects: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.local_repo: Path | None = Path(local_repo) if local_repo is not None else None
         self.api_base: str = api_base.rstrip("/")
         self.timeout: float = timeout
         self._http_client: httpx.Client | None = http_client
         self._md_cache: list[TechniqueHit] | None = None
+        # Default exclusions applied to every search (e.g. to keep eval answer keys out of retrieval).
+        self.exclude_ids: frozenset[str] = frozenset(exclude_ids or ())
+        self.exclude_projects: frozenset[str] = frozenset(exclude_projects or ())
 
     @property
     def _sqlite_path(self) -> Path | None:
@@ -156,34 +216,33 @@ class LxeKnowledgeBase:
         hardware: str | None = None,
         category: str | None = None,
         limit: int = 5,
+        exclude_ids: set[str] | frozenset[str] | None = None,
+        exclude_projects: set[str] | frozenset[str] | None = None,
     ) -> list[TechniqueHit]:
+        """Search techniques; ``exclude_*`` are unioned with the instance defaults.
+
+        Exclusions are applied before the result limit, so up to ``limit`` clean hits come back.
+        A ``project`` exclusion matches a technique's primary project or any project it lists.
+        A non-empty query with no searchable terms (punctuation or stopwords only) returns ``[]``.
+        """
         if limit <= 0:
+            return []
+        kwargs: dict[str, Any] = {
+            "query": query,
+            "hardware": hardware,
+            "category": category,
+            "limit": limit,
+            "exclude_ids": self.exclude_ids | frozenset(exclude_ids or ()),
+            "exclude_projects": self.exclude_projects | frozenset(exclude_projects or ()),
+        }
+        if query.strip() and not _tokenize(query):
             return []
 
         if self._sqlite_path is not None:
-            return self._search_sqlite(
-                self._sqlite_path,
-                query=query,
-                hardware=hardware,
-                category=category,
-                limit=limit,
-            )
-
+            return self._search_sqlite(self._sqlite_path, **kwargs)
         if self._techniques_dir is not None:
-            return self._search_markdown(
-                self._techniques_dir,
-                query=query,
-                hardware=hardware,
-                category=category,
-                limit=limit,
-            )
-
-        return self._search_api(
-            query=query,
-            hardware=hardware,
-            category=category,
-            limit=limit,
-        )
+            return self._search_markdown(self._techniques_dir, **kwargs)
+        return self._search_api(**kwargs)
 
     def get(self, technique_id: str) -> TechniqueHit | None:
         if not technique_id:
@@ -213,12 +272,14 @@ class LxeKnowledgeBase:
         hw_raw = meta.get("hardware")
         hardware = [str(x) for x in hw_raw] if isinstance(hw_raw, list) else []
         body = str(row["body"]) if include_body and "body" in row.keys() else None
+        primary = [str(row["project"])] if row["project"] else []
         return TechniqueHit(
             id=str(row["id"]),
             name=str(row["name"]),
             category=str(row["category"]),
             summary=str(row["summary"]),
             hardware=hardware,
+            projects=list(dict.fromkeys([*primary, *_project_names(meta.get("projects"))])),
             source="local_sqlite",
             body=body,
         )
@@ -230,13 +291,15 @@ class LxeKnowledgeBase:
         hardware: str | None,
         category: str | None,
         limit: int,
+        exclude_ids: frozenset[str],
+        exclude_projects: frozenset[str],
     ) -> list[TechniqueHit]:
         terms = _tokenize(query)
         where_clauses: list[str] = []
         base_args: list[Any] = []
 
         if category:
-            where_clauses.append("techniques.category = ?")
+            where_clauses.append("techniques.category = ? COLLATE NOCASE")
             base_args.append(category)
 
         if hardware:
@@ -252,13 +315,34 @@ class LxeKnowledgeBase:
             )
             base_args.extend([hardware, hw_like, hw_like])
 
-        with self._connect_sqlite(db_path) as con:
+        # Exclusions live in SQL, before LIMIT, so excluded rows never consume top-k slots.
+        if exclude_ids:
+            ids = sorted(exclude_ids)
+            where_clauses.append(f"techniques.id NOT IN ({_placeholders(ids)})")
+            base_args.extend(ids)
+        if exclude_projects:
+            projects = sorted(exclude_projects)
+            marks = _placeholders(projects)
+            where_clauses.append(
+                f"techniques.project NOT IN ({marks}) "
+                "AND NOT EXISTS (SELECT 1 FROM json_each(techniques.metadata, '$.projects') je "
+                f"WHERE json_extract(je.value, '$.project') IN ({marks}))"
+            )
+            base_args.extend([*projects, *projects])
+
+        columns = (
+            "SELECT techniques.id, techniques.name, techniques.category, "
+            "techniques.summary, techniques.project, techniques.metadata "
+        )
+
+        def _where(*extra: str) -> str:
+            clauses = [*where_clauses, *extra]
+            return f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with closing(self._connect_sqlite(db_path)) as con:
             if not terms:
-                where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
                 sql = (
-                    "SELECT techniques.id, techniques.name, techniques.category, "
-                    "techniques.summary, techniques.metadata "
-                    f"FROM techniques{where_sql} "
+                    f"{columns}FROM techniques{_where()} "
                     "ORDER BY techniques.name COLLATE NOCASE, techniques.id LIMIT ?"
                 )
                 rows = con.execute(sql, [*base_args, limit]).fetchall()
@@ -266,13 +350,9 @@ class LxeKnowledgeBase:
 
             def _run_fts(joiner: str) -> list[sqlite3.Row]:
                 fts_expr = f" {joiner} ".join(f'"{t}"' for t in terms)
-                clauses = [*where_clauses, "technique_fts MATCH ?"]
-                where_sql = " WHERE " + " AND ".join(clauses)
                 sql = (
-                    "SELECT techniques.id, techniques.name, techniques.category, "
-                    "techniques.summary, techniques.metadata "
-                    "FROM technique_fts JOIN techniques ON techniques.id = technique_fts.id"
-                    f"{where_sql} "
+                    f"{columns}FROM technique_fts JOIN techniques ON techniques.id = technique_fts.id"
+                    f"{_where('technique_fts MATCH ?')} "
                     "ORDER BY bm25(technique_fts, 0, 8, 5, 3, 2, 1), "
                     "techniques.name COLLATE NOCASE, techniques.id LIMIT ?"
                 )
@@ -283,13 +363,9 @@ class LxeKnowledgeBase:
                 rows = _run_fts("OR")
 
             # Fallback to literal substring on search_text if FTS tokenization missed something
-            if not rows and query.strip():
-                clauses = [*where_clauses, "instr(techniques.search_text, ?) > 0"]
-                where_sql = " WHERE " + " AND ".join(clauses)
+            if not rows:
                 sql = (
-                    "SELECT techniques.id, techniques.name, techniques.category, "
-                    "techniques.summary, techniques.metadata "
-                    f"FROM techniques{where_sql} "
+                    f"{columns}FROM techniques{_where('instr(lower(techniques.search_text), ?) > 0')} "
                     "ORDER BY techniques.name COLLATE NOCASE, techniques.id LIMIT ?"
                 )
                 rows = con.execute(sql, [*base_args, query.strip().lower(), limit]).fetchall()
@@ -297,9 +373,9 @@ class LxeKnowledgeBase:
             return [self._row_to_hit(r, include_body=False) for r in rows]
 
     def _get_sqlite(self, db_path: Path, technique_id: str) -> TechniqueHit | None:
-        with self._connect_sqlite(db_path) as con:
+        with closing(self._connect_sqlite(db_path)) as con:
             row = con.execute(
-                "SELECT id, name, category, summary, metadata, body FROM techniques WHERE id = ?",
+                "SELECT id, name, category, summary, project, metadata, body FROM techniques WHERE id = ?",
                 (technique_id,),
             ).fetchone()
         if row is None:
@@ -338,6 +414,7 @@ class LxeKnowledgeBase:
                     category=category,
                     summary=summary,
                     hardware=hardware,
+                    projects=_project_names(fm.get("projects")),
                     source="local_markdown",
                     body=body,
                 )
@@ -353,6 +430,8 @@ class LxeKnowledgeBase:
         hardware: str | None,
         category: str | None,
         limit: int,
+        exclude_ids: frozenset[str],
+        exclude_projects: frozenset[str],
     ) -> list[TechniqueHit]:
         entries = self._load_markdown_entries(techniques_dir)
         cat_lower = category.lower() if category else None
@@ -360,6 +439,8 @@ class LxeKnowledgeBase:
 
         filtered: list[TechniqueHit] = []
         for entry in entries:
+            if _excluded(entry, exclude_ids, exclude_projects):
+                continue
             if cat_lower and entry.category.lower() != cat_lower:
                 continue
             if hw_lower and not any(hw_lower in h.lower() for h in entry.hardware):
@@ -427,6 +508,7 @@ class LxeKnowledgeBase:
     ) -> TechniqueHit:
         hw_raw = item.get("hardware")
         hardware = [str(x) for x in hw_raw] if isinstance(hw_raw, list) else []
+        primary = [str(item["project"])] if item.get("project") else []
         body = (
             str(item["body"])
             if include_body and item.get("body") is not None
@@ -438,6 +520,7 @@ class LxeKnowledgeBase:
             category=str(item.get("category", "")),
             summary=str(item.get("summary", "")),
             hardware=hardware,
+            projects=list(dict.fromkeys([*primary, *_project_names(item.get("projects"))])),
             source="api",
             body=body,
         )
@@ -455,8 +538,12 @@ class LxeKnowledgeBase:
         hardware: str | None,
         category: str | None,
         limit: int,
+        exclude_ids: frozenset[str],
+        exclude_projects: frozenset[str],
     ) -> list[TechniqueHit]:
-        params: dict[str, Any] = {"limit": limit}
+        # The API cannot filter server-side: over-fetch, then filter client-side before the limit.
+        fetch = min(200, limit * 4 + len(exclude_ids)) if exclude_ids or exclude_projects else limit
+        params: dict[str, Any] = {"limit": fetch}
         if query:
             params["q"] = query
         if hardware:
@@ -468,7 +555,13 @@ class LxeKnowledgeBase:
         resp.raise_for_status()
         payload = resp.json()
         items = payload.get("items", []) if isinstance(payload, dict) else []
-        return [self._api_item_to_hit(item, include_body=False) for item in items[:limit]]
+        if exclude_projects and any("project" not in it and "projects" not in it for it in items):
+            raise RuntimeError(
+                "lxe API response omits project metadata; cannot enforce exclude_projects "
+                "(use a local lxe checkout for clean retrieval)"
+            )
+        hits = (self._api_item_to_hit(item, include_body=False) for item in items)
+        return [h for h in hits if not _excluded(h, exclude_ids, exclude_projects)][:limit]
 
     def _get_api(self, technique_id: str) -> TechniqueHit | None:
         resp = self._http_get(f"/techniques/{quote(technique_id, safe='')}")

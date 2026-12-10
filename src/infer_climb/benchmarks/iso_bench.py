@@ -7,6 +7,10 @@ user-supplied measurement hooks (GPU benchmarking is deliberately not built in):
 * ``measure(base_dir, cand_dir, task, order) -> (base_metric, cand_metric)``
 * ``exactness_fn(base_dir, cand_dir, task) -> dict`` with ``check_exactness`` kwargs
 * ``memory_fn(base_dir, cand_dir, task) -> (stock_peak_mib, cand_peak_mib, loaded_transient_mib)``
+
+Only a candidate diff that fails to apply is charged to the model. A worktree that
+cannot be created or an incumbent patch that no longer applies raises
+:class:`InfraError`, which the runner logs as an ``error`` turn with zero reward.
 """
 
 from __future__ import annotations
@@ -50,8 +54,21 @@ def _first(row: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> A
     return default
 
 
+def _as_bool(value: Any, default: bool = True) -> bool:
+    """Parse a dataset flag: the string ``"false"`` must not become ``True``."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off")
+    return bool(value)
+
+
 class PatchApplyFailed(RuntimeError):
-    pass
+    """The candidate diff does not apply: the model's fault."""
+
+
+class InfraError(RuntimeError):
+    """The evaluation environment is broken (worktree, incumbent patch): not the model's fault."""
 
 
 def _git(cwd: Path, *args: str, stdin: str | None = None, timeout: float = 300) -> subprocess.CompletedProcess[str]:
@@ -61,21 +78,27 @@ def _git(cwd: Path, *args: str, stdin: str | None = None, timeout: float = 300) 
 
 
 @contextmanager
-def patched_worktree(repo: Path, commit: str, patch: str = "") -> Iterator[Path]:
-    """Check out ``commit`` into a throwaway detached worktree and apply ``patch`` (if any)."""
+def patched_worktree(repo: Path, commit: str, patch: str = "", *, candidate: bool = True) -> Iterator[Path]:
+    """Check out ``commit`` into a throwaway detached worktree and apply ``patch`` (if any).
+
+    A patch that does not apply raises :class:`PatchApplyFailed` when it is the ``candidate``'s
+    and :class:`InfraError` otherwise (the incumbent applied before, so the setup is broken).
+    """
     root = Path(tempfile.mkdtemp(prefix="infer-climb-wt-"))
     wt = root / "wt"
     added = False
     try:
+        _git(repo, "worktree", "prune")  # drop stale entries left by killed runs
         res = _git(repo, "worktree", "add", "--detach", str(wt), commit)
         if res.returncode != 0:
-            raise PatchApplyFailed(f"git worktree add failed: {res.stderr.strip()}")
+            raise InfraError(f"git worktree add failed: {res.stderr.strip()}")
         added = True
         if patch.strip():
             text = patch if patch.endswith("\n") else patch + "\n"
             res = _git(wt, "apply", "--whitespace=nowarn", "-", stdin=text)
             if res.returncode != 0:
-                raise PatchApplyFailed(f"git apply failed: {res.stderr.strip()}")
+                error = PatchApplyFailed if candidate else InfraError
+                raise error(f"git apply failed: {res.stderr.strip()}")
         yield wt
     finally:
         if added:
@@ -129,6 +152,11 @@ class IsoBenchAdapter(BenchmarkAdapter):
         tasks = []
         for i, row in enumerate(rows):
             base = _first(row, _BASE_KEYS)
+            if base is None:
+                raise ValueError(
+                    f"ISO-Bench row {i} has no base commit (tried {', '.join(_BASE_KEYS)}); "
+                    "every evaluation of it would fail"
+                )
             tasks.append(
                 TaskSpec(
                     task_id=str(_first(row, _ID_KEYS, f"{self.engine}-{i}")),
@@ -137,7 +165,7 @@ class IsoBenchAdapter(BenchmarkAdapter):
                     description=str(_first(row, _DESC_KEYS, "")),
                     baseline_code="",  # cumulative diff of the incumbent; empty = stock code
                     hardware=str(row.get("hardware") or "1x H100"),
-                    higher_is_better=bool(row.get("higher_is_better", True)),
+                    higher_is_better=_as_bool(row.get("higher_is_better")),
                     metadata={
                         "candidate_format": "diff",
                         "base_commit": base,
@@ -164,13 +192,13 @@ class IsoBenchAdapter(BenchmarkAdapter):
         if not repo or not commit:
             raise ValueError(f"task {task.task_id} needs metadata repo_path and base_commit to evaluate")
         if self.measure is None:
-            raise NotImplementedError(
+            raise InfraError(
                 "IsoBenchAdapter needs a `measure` hook to time workloads (requires GPU); none was provided"
             )
 
         try:
             with (
-                patched_worktree(Path(repo), commit, task.baseline_code) as base_dir,
+                patched_worktree(Path(repo), commit, task.baseline_code, candidate=False) as base_dir,
                 patched_worktree(Path(repo), commit, candidate_code) as cand_dir,
             ):
                 return self._gate(task, lint, base_dir, cand_dir, aa_band)
