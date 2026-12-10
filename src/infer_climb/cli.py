@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Optional
@@ -84,6 +85,16 @@ def _make_llm(
 ) -> LLMClient:
     if model == "mock":
         return MockLLMClient()
+    if model.startswith("fw-sampler://"):
+        from infer_climb.train.sampler_client import FireworksSamplerLLMClient
+
+        snap = model.removeprefix("fw-sampler://")
+        key = api_key or os.environ.get("FIREWORKS_API_KEY", "")
+        return FireworksSamplerLLMClient(
+            snap,
+            api_key=key,
+            reasoning_effort=reasoning_effort or "medium",
+        )
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else None
     return OpenAICompatClient(
         base_url=_resolve_base_url(model, base_url),
