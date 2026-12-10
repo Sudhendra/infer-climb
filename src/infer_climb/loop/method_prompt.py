@@ -318,18 +318,35 @@ def parse_llm_response(text: str, require_bound: bool = True) -> ParsedProposal:
             patch=_clean_str(data.get("patch")),
         )
     else:
+        hypothesis = extract_tag(text, "hypothesis") or ""
+        bound = extract_tag(text, "bound") or ""
+        kb_query = extract_tag(text, "kb_query") or None
+        code = _extract_block(text, "code")
+        patch = _extract_block(text, "patch")
+        # If the model submitted runnable code/patch with prose explanation instead of <hypothesis> tags,
+        # salvage the first non-tag line before the code/bound block rather than discarding valid GPU code.
+        if not hypothesis and (code is not None or patch is not None):
+            head = re.split(r"<(?:bound|code|patch|kb_query)>", text, maxsplit=1, flags=re.IGNORECASE)[0]
+            for line in head.splitlines():
+                cleaned = line.strip(" #*-:")
+                if cleaned and not cleaned.startswith("<"):
+                    hypothesis = cleaned[:240]
+                    break
         proposal = ParsedProposal(
-            hypothesis=extract_tag(text, "hypothesis") or "",
-            bound=extract_tag(text, "bound") or "",
-            kb_query=extract_tag(text, "kb_query") or None,
-            code=_extract_block(text, "code"),
-            patch=_extract_block(text, "patch"),
+            hypothesis=hypothesis,
+            bound=bound,
+            kb_query=kb_query,
+            code=code,
+            patch=patch,
         )
 
-    if not proposal.hypothesis:
-        proposal.errors.append("missing <hypothesis>")
-    if require_bound and not proposal.bound:
-        proposal.errors.append("missing <bound>")
+    # Pure KB lookup turns do not need a hypothesis/bound before reading the KB.
+    is_pure_lookup = bool(proposal.kb_query) and not proposal.has_candidate
+    if not is_pure_lookup:
+        if not proposal.hypothesis:
+            proposal.errors.append("missing <hypothesis>")
+        if require_bound and not proposal.bound:
+            proposal.errors.append("missing <bound>")
     if proposal.code is not None and proposal.patch is not None:
         proposal.errors.append("both <code> and <patch> given; send exactly one")
     if not proposal.has_candidate and not proposal.kb_query:
