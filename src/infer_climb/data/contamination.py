@@ -26,6 +26,7 @@ from infer_climb.benchmarks.trap_eval import CLEAN_EXCLUDE_PROJECTS, load_trap_s
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PILOT_PATH = REPO_ROOT / "benchmarks" / "kernelbench_pilot_20.jsonl"
 DEFAULT_TRAPS_PATH = REPO_ROOT / "traps" / "okc_trap_suite_v1.jsonl"
+DEFAULT_ISOBENCH_COMMITS_PATH = REPO_ROOT / "benchmarks" / "isobench_heldout_commits.json"
 
 ALLOWED_LICENSES = frozenset(
     {
@@ -69,10 +70,17 @@ class ContaminationFirewall:
         pilot_path: Path = DEFAULT_PILOT_PATH,
         traps_path: Path = DEFAULT_TRAPS_PATH,
         iso_commits: set[str] | None = None,
+        iso_commits_path: Path = DEFAULT_ISOBENCH_COMMITS_PATH,
     ) -> "ContaminationFirewall":
+        loaded_iso: set[str] = {c.lower() for c in (iso_commits or set()) if c}
+        if iso_commits_path.exists():
+            try:
+                loaded_iso.update(str(c).lower() for c in json.loads(iso_commits_path.read_text()) if c)
+            except Exception:
+                pass
         fw = cls(
             trap_exclude_projects=set(CLEAN_EXCLUDE_PROJECTS) | {"other:sudhendra-okc-2026"},
-            iso_commits={c.lower() for c in (iso_commits or set()) if c},
+            iso_commits=loaded_iso,
         )
         if pilot_path.exists():
             for line in pilot_path.read_text().splitlines():
@@ -177,6 +185,10 @@ class ContaminationFirewall:
         for tcid in self.trap_case_ids:
             if tcid in full_text:
                 errs.append(f"text_mentions_trap_case:{tcid}")
+        full_lower = full_text.lower()
+        for iso_c in self.iso_commits:
+            if len(iso_c) >= 10 and iso_c[:12] in full_lower:
+                errs.append(f"text_mentions_iso_commit:{iso_c[:12]}")
         return errs
 
 

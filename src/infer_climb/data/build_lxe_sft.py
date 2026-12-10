@@ -73,6 +73,24 @@ Return strict JSON with keys:
 - "assistant_reply": concise <analysis>...</analysis> followed by <label>reject</label> or <label>fix_bug</label>.
 """
 
+REGIME_KEEP_PROMPT = """\
+Reference technique card (CC0):
+- id: {id}
+- name: {name}
+- category: {category}
+- summary: {summary}
+- body:
+{body}
+
+Create ONE realistic triage scenario where a developer applies this technique cleanly in the RIGHT hardware/bottleneck regime, with a paired ABBA measurement cleanly above the A/A noise floor, exactness passing (rtol/KL within gate), memory within budget, and no capture-lint hacks, so the right engineering verdict is KEEP.
+
+Return strict JSON with keys:
+- "user_prompt": concrete scenario + measurement table (including A/A noise band, paired ABBA median & min gain, exactness & memory numbers) + question asking whether to keep, reject, or fix_bug (120-250 words). Do NOT hint the answer in the wording.
+- "label": "keep".
+- "reasoning": crisp verification math checking regime fit, noise-band margin, exactness, and memory gate (80-180 words).
+- "assistant_reply": concise <analysis>...</analysis> followed by <label>keep</label>.
+"""
+
 TRAIN_BOUND_SYSTEM = (
     "You are an inference-performance engineer. Model the bottleneck first, bound each lever with "
     "arithmetic before building it, and propose one concrete, numerically exact change."
@@ -150,7 +168,12 @@ def _generate_one(
     write_lock: threading.Lock,
     out_path: Path,
 ) -> bool:
-    tmpl = BOUND_PLAN_PROMPT if mode == "bound_and_plan" else REGIME_REJECT_PROMPT
+    if mode == "bound_and_plan":
+        tmpl = BOUND_PLAN_PROMPT
+    elif mode == "regime_keep":
+        tmpl = REGIME_KEEP_PROMPT
+    else:
+        tmpl = REGIME_REJECT_PROMPT
     prompt = tmpl.format(**tech)
     resp = client.chat(
         [{"role": "system", "content": GEN_SYSTEM}, {"role": "user", "content": prompt}],
@@ -163,11 +186,13 @@ def _generate_one(
     u = str(obj.get("user_prompt") or "").strip()
     r = str(obj.get("reasoning") or "").strip()
     a = str(obj.get("assistant_reply") or "").strip()
-    if len(u) < 60 or len(a) < 60:
+    if len(u) < 60 or len(a) < 60 or len(r) < 30:
         return False
     if mode == "bound_and_plan" and ("<hypothesis>" not in a or "<bound>" not in a):
         return False
-    if mode == "regime_reject" and "<label>" not in a:
+    if mode in ("regime_reject", "regime_keep") and "<label>" not in a:
+        return False
+    if mode == "regime_keep" and "<label>keep</label>" not in a.lower():
         return False
 
     rec = {
@@ -201,7 +226,13 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=Path("data/lxe_sft_pairs.jsonl"))
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--workers", type=int, default=12)
-    parser.add_argument("--limit", type=int, default=550, help="Number of techniques to process (x2 modes = ~1100 rows)")
+    parser.add_argument("--limit", type=int, default=550, help="Number of techniques to process")
+    parser.add_argument(
+        "--modes",
+        nargs="+",
+        default=["bound_and_plan", "regime_reject"],
+        choices=["bound_and_plan", "regime_reject", "regime_keep"],
+    )
     args = parser.parse_args()
 
     api_key = os.environ.get("FIREWORKS_API_KEY")
@@ -235,7 +266,7 @@ def main() -> None:
     jobs = [
         (t, mode)
         for t in ordered
-        for mode in ("bound_and_plan", "regime_reject")
+        for mode in args.modes
         if f"lxe:{t['id']}:{mode}" not in done_ids
     ]
     print(f"Generating {len(jobs)} clean lxe CC0 rows ({len(done_ids)} already done) with {args.workers} workers...")

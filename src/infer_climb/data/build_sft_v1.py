@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import threading
 import time
 from collections import Counter, defaultdict
@@ -278,8 +279,79 @@ def _annotate_one(
     return True
 
 
+_AMD_HIP_RE = re.compile(r"__builtin_amdgcn|hipLaunchKernel|\bck::|amdgcn|\bgfx9|\bcdna|__HIP|\brocm\b", re.I)
+_POPCORN_LINE_RE = re.compile(r"^[ \t]*#!POPCORN[^\n]*\n?", re.MULTILINE)
+_KB_MENTION_RE = re.compile(r"knowledge\s+base|kb\s+hit|kb_query|\blxe\b", re.I)
+
+
+def _strip_popcorn(text: str) -> str:
+    return _POPCORN_LINE_RE.sub("", text)
+
+
+def _extract_before_context_from_patch(patch: str, max_chars: int = 4500) -> str:
+    """Reconstruct exact pre-patch source context lines from a unified diff (so the model never edits blind)."""
+    out_lines: list[str] = []
+    for ln in patch.splitlines():
+        if ln.startswith("--- a/") or ln.startswith("--- "):
+            out_lines.append(f"# File: {ln[4:].strip()}")
+        elif ln.startswith("+++ ") or ln.startswith("diff --git "):
+            continue
+        elif ln.startswith("@@"):
+            out_lines.append(ln)
+        elif ln.startswith("+"):
+            continue
+        elif ln.startswith("-") or ln.startswith(" "):
+            out_lines.append(ln[1:])
+    return "\n".join(out_lines).strip()[:max_chars]
+
+
+def _extract_patch_tag(text: str) -> str:
+    m = re.search(r"<patch>\s*(.*?)\s*</patch>", text, re.DOTALL | re.I)
+    return m.group(1) if m else ""
+
+
+def _clean_mined_record(rec: dict[str, Any]) -> dict[str, Any] | None:
+    """Post-process cached mined records: fix serving_diffs source context, drop AMD-HIP-only, strip #!POPCORN."""
+    meta = rec.get("metadata") or {}
+    mix = meta.get("mix")
+    msgs = rec.get("messages") or []
+    if len(msgs) < 3:
+        return None
+    if len(str(msgs[-1].get("reasoning_content") or "").strip()) < 30:
+        return None
+
+    if mix == "kernel_chains":
+        asst = str(msgs[-1].get("content") or "")
+        # Filter AMD/ROCm/HIP-specific C++ kernels (keep portable Triton/PyTorch kernels)
+        if _AMD_HIP_RE.search(asst):
+            return None
+        # Strip #!POPCORN header boilerplate from both incumbent prompt and target code
+        msgs[1]["content"] = _strip_popcorn(str(msgs[1]["content"]))
+        msgs[-1]["content"] = _strip_popcorn(asst)
+        return rec
+
+    if mix == "serving_diffs":
+        patch = _extract_patch_tag(str(msgs[-1].get("content") or ""))
+        before_ctx = _extract_before_context_from_patch(patch)
+        if len(before_ctx) < 80:
+            # Pure new-file diff with no pre-patch context -> drop to prevent blind hallucination
+            return None
+        user_txt = str(msgs[1]["content"])
+        if "# File:" not in user_txt:
+            anchor = "## Current best patch"
+            snippet = f"\n\n### Pre-patch source context (exact base lines to edit)\n```\n{before_ctx}\n```\n\n"
+            if anchor in user_txt:
+                user_txt = user_txt.replace(anchor, snippet.lstrip("\n") + anchor, 1)
+            else:
+                user_txt = user_txt + snippet
+            msgs[1]["content"] = user_txt
+        return rec
+
+    return rec
+
+
 COMPRESS_STAR_REASONING_PROMPT = """\
-You are compressing a verbose GPU-optimization reasoning trace for SFT distillation.
+You are compressing a verbose GPU-optimization reasoning trace for standalone SFT distillation (NO external knowledge base is present in the prompt).
 Task: {task_id} (Turn {turn}, verified {speedup:.2f}x speedup on NVIDIA L4).
 Original hypothesis: {hypothesis}
 Original bound: {bound}
@@ -287,21 +359,44 @@ Original bound: {bound}
 Original verbose reasoning (excerpt):
 {verbose_reasoning}
 
-Rewrite this reasoning as a crisp, dense, step-by-step engineering thought trace (120-260 words max) that:
+Rewrite this reasoning as a crisp, dense, self-contained engineering thought trace (120-240 words max) that:
 1. Identifies the exact dominant bottleneck in the incumbent.
 2. Shows the roofline/traffic arithmetic bound.
 3. Explains why this exact kernel change achieves the speedup and preserves numerical exactness.
+CRITICAL: Do NOT mention any "knowledge base", "KB hits", "lxe", or tool lookup — reason strictly from first principles and the code.
 Return ONLY the compressed plain-text reasoning (no JSON, no XML tags, no filler).
 """
+
+
+def _clean_star_reasoning_local(reas: str, max_chars: int = 3200) -> str:
+    """Remove any phantom KB references and cleanly trim overly long reasoning without API calls."""
+    # Drop sentences referencing KB hits / lxe when no KB is present in C_baked prompts
+    sentences = re.split(r"(?<=[.!?])\s+", reas.strip())
+    kept = [s for s in sentences if not _KB_MENTION_RE.search(s)]
+    cleaned = " ".join(kept).strip()
+    if len(cleaned) < 40:
+        cleaned = _KB_MENTION_RE.sub("hardware analysis", reas).strip()
+    if len(cleaned) > max_chars:
+        cut = cleaned[:max_chars].rsplit(".", 1)[0]
+        cleaned = (cut + ".") if len(cut) > 200 else cleaned[:max_chars]
+    return cleaned
 
 
 def _load_star_records(
     star_paths: list[Path],
     *,
     client: OpenAICompatClient | None = None,
-    compress_over_tokens: int = 2500,
+    compressed_cache_path: Path = Path("data/star_compressed_cache.json"),
+    compress_over_tokens: int = 1500,
+    compress_over_chars: int = 3400,
     workers: int = 12,
 ) -> list[dict[str, Any]]:
+    cached_reas: dict[str, str] = {}
+    if compressed_cache_path.exists():
+        try:
+            cached_reas = json.loads(compressed_cache_path.read_text())
+        except Exception:
+            pass
     raw_kept: list[dict[str, Any]] = []
     seen_code: set[str] = set()
     for path in star_paths:
@@ -316,7 +411,6 @@ def _load_star_records(
             turn = int(r.get("turn", 1))
             spd = float(r.get("turn_speedup", 1.0))
             recov = bool(r.get("recovered_from_error"))
-            # Filter out trivial micro-tweaks on T1 (<1.05x); keep real T2-3 stack wins (>=1.02x) or bug recoveries
             if turn == 1 and spd < 1.05:
                 continue
             if turn > 1 and spd < 1.02 and not recov:
@@ -331,13 +425,26 @@ def _load_star_records(
             seen_code.add(cand_key)
             raw_kept.append({"row": r, "parsed": parsed})
 
-    # Compress verbose >2500-token reasoning traces so we keep huge 2x-48x wins WITHOUT teaching runaway thinking
+    def _star_id(r: dict[str, Any]) -> str:
+        return f"star_l4:{r['task_id']}:s{r.get('seed',1)}:t{int(r.get('turn', 1))}"
+
+    def _needs_compress(item: dict[str, Any]) -> bool:
+        r = item["row"]
+        sid = _star_id(r)
+        reas = cached_reas.get(sid) or str(r.get("reasoning_content") or "").strip()
+        return (
+            (sid not in cached_reas and int(r.get("reasoning_tokens") or 0) > compress_over_tokens)
+            or len(reas) > compress_over_chars
+            or bool(_KB_MENTION_RE.search(reas))
+        )
+
     def _compress(item: dict[str, Any]) -> str:
         r = item["row"]
         parsed = item["parsed"]
-        reas = str(r.get("reasoning_content") or "").strip()
-        if client is None or int(r.get("reasoning_tokens") or 0) <= compress_over_tokens:
-            return reas
+        sid = _star_id(r)
+        reas = cached_reas.get(sid) or str(r.get("reasoning_content") or "").strip()
+        if client is None:
+            return _clean_star_reasoning_local(reas, max_chars=compress_over_chars)
         try:
             prompt = COMPRESS_STAR_REASONING_PROMPT.format(
                 task_id=r["task_id"],
@@ -347,35 +454,38 @@ def _load_star_records(
                 bound=(parsed.bound or "")[:400],
                 verbose_reasoning=reas[:6000],
             )
-            resp = client.chat(
-                [{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=1024,
-            )
+            resp = client.chat([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=1024)
             cleaned = (resp.text or "").strip()
-            if 60 <= len(cleaned) <= 2600:
+            if 60 <= len(cleaned) <= 2600 and not _KB_MENTION_RE.search(cleaned):
                 return cleaned
         except Exception:
             pass
-        return reas[:2400]
+        return _clean_star_reasoning_local(reas, max_chars=compress_over_chars)
 
-    to_compress = [i for i, it in enumerate(raw_kept) if int(it["row"].get("reasoning_tokens") or 0) > compress_over_tokens]
+    to_compress = [i for i, it in enumerate(raw_kept) if _needs_compress(it)]
     compressed_map: dict[int, str] = {}
-    if client is not None and to_compress:
-        print(f"  Compressing {len(to_compress)} verbose STaR reasoning traces (>{compress_over_tokens} toks)...")
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(_compress, raw_kept[i]): i for i in to_compress}
-            for fut in as_completed(futs):
-                compressed_map[futs[fut]] = fut.result()
+    if to_compress:
+        if client is not None:
+            print(f"  Compressing {len(to_compress)} STaR reasoning traces via LLM...")
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(_compress, raw_kept[i]): i for i in to_compress}
+                for fut in as_completed(futs):
+                    compressed_map[futs[fut]] = fut.result()
+        else:
+            print(f"  Cleaning {len(to_compress)} STaR reasoning traces locally (no API calls)...")
+            for i in to_compress:
+                compressed_map[i] = _compress(raw_kept[i])
 
     out: list[dict[str, Any]] = []
     for i, item in enumerate(raw_kept):
         r = item["row"]
         parsed = item["parsed"]
+        sid = _star_id(r)
         turn = int(r.get("turn", 1))
         spd = float(r.get("turn_speedup", 1.0))
         recov = bool(r.get("recovered_from_error"))
-        reas = compressed_map.get(i, str(r.get("reasoning_content") or "").strip())
+        reas = compressed_map.get(i) or cached_reas.get(sid) or str(r.get("reasoning_content") or "").strip()
+        reas = _clean_star_reasoning_local(reas, max_chars=compress_over_chars)
         hyp = parsed.hypothesis or "Optimize GPU kernel"
         bnd = parsed.bound or f"Verified {spd:.2f}x speedup on NVIDIA L4."
         if parsed.code is not None:
@@ -384,15 +494,11 @@ def _load_star_records(
             clean_reply = f"<hypothesis>{hyp}</hypothesis>\n<bound>{bnd}</bound>\n<patch>\n{(parsed.patch or '').rstrip()}\n</patch>"
         out.append(
             {
-                "id": f"star_l4:{r['task_id']}:s{r.get('seed',1)}:t{turn}",
+                "id": sid,
                 "messages": [
                     {"role": "system", "content": r["system_prompt_c_baked"]},
                     {"role": "user", "content": r["user_prompt_c_baked"]},
-                    {
-                        "role": "assistant",
-                        "reasoning_content": reas,
-                        "content": clean_reply,
-                    },
+                    {"role": "assistant", "reasoning_content": reas, "content": clean_reply},
                 ],
                 "metadata": {
                     "mix": "star_l4",
@@ -406,7 +512,7 @@ def _load_star_records(
                     "hardware": "L4",
                     "speedup": spd,
                     "reasoning_tokens": r.get("reasoning_tokens"),
-                    "reasoning_compressed": i in compressed_map,
+                    "reasoning_compressed": (i in compressed_map) or (sid in cached_reas),
                 },
             }
         )
@@ -427,6 +533,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--skip-annotate", action="store_true")
     parser.add_argument("--annotate-only", action="store_true")
+    parser.add_argument("--no-llm-compress", action="store_true")
     args = parser.parse_args()
 
     # Step 1: Grounded annotation of raw mined kernel transitions + serving patches
@@ -477,12 +584,20 @@ def main() -> None:
         print("Annotation-only mode complete.")
         return
 
-    # Step 2: Gather all sources (compress verbose >2500-tok STaR reasoning traces into crisp <think>)
-    print("[2/4] Gathering all SFT sources...")
+    # Step 2: Gather all sources (apply mined cleaners + compress verbose/KB-referencing STaR reasoning)
+    print("[2/4] Gathering and cleaning all SFT sources...")
     all_recs: list[dict[str, Any]] = []
+    mined_dropped = 0
     if args.annotated_cache.exists():
-        all_recs.extend(json.loads(ln) for ln in args.annotated_cache.read_text().splitlines() if ln.strip())
-    api_key_opt = os.environ.get("FIREWORKS_API_KEY")
+        for ln in args.annotated_cache.read_text().splitlines():
+            if not ln.strip():
+                continue
+            cleaned = _clean_mined_record(json.loads(ln))
+            if cleaned is not None:
+                all_recs.append(cleaned)
+            else:
+                mined_dropped += 1
+    api_key_opt = None if args.no_llm_compress else os.environ.get("FIREWORKS_API_KEY")
     compress_client = (
         OpenAICompatClient(
             FIREWORKS_BASE_URL,
@@ -495,9 +610,17 @@ def main() -> None:
     )
     star_recs = _load_star_records(args.star, client=compress_client, workers=args.workers)
     all_recs.extend(star_recs)
+    lxe_dropped = 0
     if args.lxe.exists():
-        all_recs.extend(json.loads(ln) for ln in args.lxe.read_text().splitlines() if ln.strip())
-    print(f"  Raw combined rows: {len(all_recs)} (STaR L4={len(star_recs)})")
+        for ln in args.lxe.read_text().splitlines():
+            if not ln.strip():
+                continue
+            r = json.loads(ln)
+            if len(str(r["messages"][-1].get("reasoning_content") or "").strip()) < 30:
+                lxe_dropped += 1
+                continue
+            all_recs.append(r)
+    print(f"  Cleaned combined rows: {len(all_recs)} (STaR L4={len(star_recs)}, mined_dropped={mined_dropped}, lxe_empty_dropped={lxe_dropped})")
 
     # Step 3: Firewall + Dedup + Exact GLM-5.3-Flash Token Length Filter
     print(f"[3/4] Running ContaminationFirewall + GLM-5.3-Flash tokenizer length filter (<= {args.max_seq_tokens} toks)...")
@@ -566,10 +689,31 @@ def main() -> None:
                 train_by_mix[mix].extend(grp_map[g])
         val_recs.extend(mix_val)
 
-    # Balance training mix: cap lxe_decisions at 580 (~25%) and oversample high-signal on-policy star_l4 2x (~15%)
-    if len(train_by_mix["lxe_decisions"]) > 580:
-        rng.shuffle(train_by_mix["lxe_decisions"])
-        train_by_mix["lxe_decisions"] = train_by_mix["lxe_decisions"][:580]
+    # Balance lxe_decisions cleanly across all 3 modes so triage label prior never skews against 'keep'!
+    # Match balanced triage ratio (~27% keep / ~27% fix_bug / ~46% reject) + bound_and_plan.
+    lxe_rows = train_by_mix["lxe_decisions"]
+    if lxe_rows:
+        keep_rows, fix_rows, rej_rows, plan_rows = [], [], [], []
+        for r in lxe_rows:
+            src = str(r["metadata"].get("source", ""))
+            txt = str(r["messages"][-1].get("content", "")).lower()
+            if src == "lxe_cc0:bound_and_plan":
+                plan_rows.append(r)
+            elif "<label>keep</label>" in txt:
+                keep_rows.append(r)
+            elif "<label>fix_bug</label>" in txt:
+                fix_rows.append(r)
+            else:
+                rej_rows.append(r)
+        for lst in (keep_rows, fix_rows, rej_rows, plan_rows):
+            rng.shuffle(lst)
+        n_keep = len(keep_rows)
+        if n_keep > 0:
+            # Cap fix_bug ~1.0x keep and reject ~1.7x keep (matching ~27/27/46 triage balance!)
+            fix_rows = fix_rows[: max(n_keep, 32)]
+            rej_rows = rej_rows[: max(int(round(n_keep * 1.75)), 56)]
+        plan_rows = plan_rows[:360]
+        train_by_mix["lxe_decisions"] = plan_rows + keep_rows + fix_rows + rej_rows
 
     train_recs: list[dict[str, Any]] = []
     for mix, rows in train_by_mix.items():
