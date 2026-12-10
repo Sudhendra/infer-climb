@@ -76,10 +76,21 @@ def _resolve_base_url(model: str, base_url: str) -> str:
     return base_url
 
 
-def _make_llm(model: str, base_url: str, api_key: Optional[str]) -> LLMClient:
+def _make_llm(
+    model: str,
+    base_url: str,
+    api_key: Optional[str],
+    reasoning_effort: Optional[str] = None,
+) -> LLMClient:
     if model == "mock":
         return MockLLMClient()
-    return OpenAICompatClient(base_url=_resolve_base_url(model, base_url), api_key=api_key, model=model)
+    extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else None
+    return OpenAICompatClient(
+        base_url=_resolve_base_url(model, base_url),
+        api_key=api_key,
+        model=model,
+        extra_body=extra,
+    )
 
 
 def _emit(data: Any) -> None:
@@ -246,7 +257,9 @@ def compare_arms_cmd(
 EXECUTORS = ("local", "modal")
 
 
-def _make_executor(executor: str, gpu: str, timeout_s: Optional[int]) -> Any:
+def _make_executor(
+    executor: str, gpu: str, timeout_s: Optional[int], *, use_deployed: bool = False
+) -> Any:
     """A context-managed kernel executor; Modal keeps one app session open for the whole command."""
     if executor == "local":
         from infer_climb.executors import LocalKernelExecutor
@@ -259,7 +272,11 @@ def _make_executor(executor: str, gpu: str, timeout_s: Optional[int]) -> Any:
             typer.echo("the Modal executor needs `pip install 'infer-climb[modal]'` and `modal setup`", err=True)
             raise typer.Exit(2) from exc
         try:
-            return ModalKernelExecutor(gpu=gpu, timeout_s=timeout_s or DEFAULT_TIMEOUT_S)
+            return ModalKernelExecutor(
+                gpu=gpu,
+                timeout_s=timeout_s or DEFAULT_TIMEOUT_S,
+                use_deployed=use_deployed,
+            )
         except ValueError as exc:
             raise typer.BadParameter(str(exc), param_hint="--gpu") from exc
     raise typer.BadParameter(f"must be one of {', '.join(EXECUTORS)}", param_hint="--executor")
@@ -336,6 +353,9 @@ def run(
     aa_band: float = typer.Option(0.005, help="A/A noise band (replaced per task by --calibrate-aa)."),
     max_tokens: int = typer.Option(DEFAULT_MAX_TOKENS, help="Max completion tokens per call."),
     temperature: float = typer.Option(0.0, help="Sampling temperature."),
+    reasoning_effort: Optional[str] = typer.Option(
+        None, help="Optional reasoning_effort (e.g. low | medium | high) passed in extra_body."
+    ),
     seed: Optional[int] = typer.Option(None, help="Sampling seed."),
     task_id: Optional[str] = typer.Option(None, help="Run only this task id (fast smoke tests)."),
     use_lxe_kb: bool = typer.Option(False, "--use-lxe-kb", help="Give the model the lxe knowledge-base tool."),
@@ -346,6 +366,7 @@ def run(
     limit: Optional[int] = typer.Option(None, help="Run at most this many tasks."),
     executor: str = typer.Option("local", help="Where kernel harnesses run: local | modal."),
     gpu: str = typer.Option("L4", help="Modal GPU: L4 | T4 | A10G | L40S | A100."),
+    deployed: bool = typer.Option(False, "--deployed", help="Reuse deployed Modal app if present."),
     harness_timeout: Optional[int] = typer.Option(None, help="Per-evaluation harness timeout in seconds."),
     calibrate_aa: bool = typer.Option(
         False, "--calibrate-aa", help="Measure each task's A/A band on the target GPU before hill-climbing."
@@ -357,10 +378,10 @@ def run(
     _check_executor_suite(suite, executor)
     if calibrate_aa and suite != "kernel_bench":
         raise typer.BadParameter("A/A calibration needs a GPU suite (kernel_bench)", param_hint="--calibrate-aa")
-    ex = _make_executor(executor, gpu, harness_timeout) if suite == "kernel_bench" else None
+    ex = _make_executor(executor, gpu, harness_timeout, use_deployed=deployed) if suite == "kernel_bench" else None
     adapter = _make_adapter(suite, data, ex, _hardware_label(executor, gpu))
     tasks = _select_tasks(adapter, task_id, limit)
-    llm = _make_llm(model, base_url, api_key)
+    llm = _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort)
     kb = LxeKnowledgeBase(local_repo=lxe_repo) if use_lxe_kb else None
     cfg = HillClimbConfig(
         arm=arm,  # type: ignore[arg-type]
