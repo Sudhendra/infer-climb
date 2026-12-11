@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Generate publication-grade figures and 12-arm scoreboard for infer-climb.
+"""Generate clean figures and headline card for infer-climb.
 
-Reads directly from raw run logs:
-  - runs/pilot_l4_v1/*.jsonl (12 evaluation trajectory files across 4 models)
-  - runs/day3_signal/*.json (12 OOD OKC trap suite summaries across 4 models)
-  - runs/rl_v1_inkling2s/rl_log.jsonl (16-step CISPO RL log)
+Reads directly from:
+  - results/scoreboard_4models_12arms_v1.json (all 12-arm evaluation metrics)
+  - runs/rl_v1_inkling2s/rl_log.jsonl (16-step live-GPU RL log)
+
+Pass --rebuild-scoreboard to recompute results/scoreboard_4models_12arms_v1.json
+from raw run logs under runs/pilot_l4_v1/ and runs/day3_signal/.
 
 Writes:
-  - results/scoreboard_4models_12arms_v1.json
+  - assets/plots/hero_x_card.{png,svg}
   - assets/plots/fig1_pareto_frontier.{png,svg}
   - assets/plots/fig2_per_task_l2_speedups.{png,svg}
   - assets/plots/fig3_rl_dynamics_and_traps.{png,svg}
@@ -16,6 +18,7 @@ Writes:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 from collections import defaultdict
@@ -23,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
@@ -38,18 +42,24 @@ SCOREBOARD_12_PATH = RESULTS_DIR / "scoreboard_4models_12arms_v1.json"
 OUT_DIR = REPO_ROOT / "assets" / "plots"
 
 OUTLIER_TASK_ID = "kb-l2-014-14_Gemm_Divide_Sum_Scaling"
+OUTLIER_FOOTNOTE = (
+    "Note: Excludes 1 algebraic shortcut outlier (task #14, GEMM-to-GEMV rewrite, "
+    "12.5×–90.8×); 20-task totals reported in README table."
+)
 
 # Okabe-Ito colorblind-safe palette
 C_GLM = "#0072B2"       # Blue
 C_INK = "#D55E00"       # Vermilion
 C_OPUS = "#009E73"      # Bluish green
 C_NEON = "#CC79A7"      # Reddish purple
-C_GREEN = "#009E73"     # Bluish green (RL keep curve)
-C_SLATE = "#555555"     # Neutral dark gray
-C_GRAY_A = "#D6D6D6"    # Arm A bar
-C_GRAY_B = "#9099A2"    # Arm B bar
-C_GLM_C = "#6BAED6"     # Arm C GLM tint
-C_INK_C = "#F4A582"     # Arm C Inkling tint
+C_GREEN = "#009E73"     # Bluish green (RL verified speedups)
+C_SLATE = "#4B5563"     # Muted dark gray
+C_INK_TEXT = "#111827"  # Near-black headline text
+C_SPINE = "#D1D5DB"     # Light gray editorial spine
+C_GRAY_A = "#D6D6D6"    # Base bar
+C_GRAY_B = "#9099A2"    # +Prompt & KB bar
+C_GLM_C = "#6BAED6"     # +SFT GLM tint
+C_INK_C = "#F4A582"     # +SFT Inkling tint
 
 MODEL_COLORS = {
     "GLM-5.3-Flash": C_GLM,
@@ -58,8 +68,7 @@ MODEL_COLORS = {
     "Gemini 4 Neon": C_NEON,
 }
 
-# Published API pricing ($ per 1M input / output tokens), preserving exact
-# open-model rates used in results/scoreboard_2x4_v1.json.
+# Published API pricing ($ per 1M input / output tokens)
 PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "GLM-5.3-Flash": {"input": 0.15, "output": 0.50},
     "Inkling-2-Small": {"input": 0.30, "output": 1.00},
@@ -68,7 +77,6 @@ PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
 }
 
 ARM_SPECS: list[dict[str, str]] = [
-    # Open MoEs (8 arms)
     {
         "id": "glm53__A_base",
         "model": "GLM-5.3-Flash",
@@ -141,7 +149,6 @@ ARM_SPECS: list[dict[str, str]] = [
         "pilot_file": "runs/pilot_l4_v1/inkling2s_D_rl_v1.jsonl",
         "trap_file": "runs/day3_signal/inkling2s_D_rl_v1_traps.json",
     },
-    # Frontier models (4 arms)
     {
         "id": "opus55__A_base",
         "model": "Claude Opus 5.5",
@@ -180,8 +187,20 @@ ARM_SPECS: list[dict[str, str]] = [
     },
 ]
 
+ARM_PLAIN = {
+    "A": "Base",
+    "B": "+Prompt & KB",
+    "C": "+SFT",
+    "D": "+RL",
+}
+ARM_SHORT_PLAIN = {
+    "A": "Base",
+    "B": "+Prompt",
+    "C": "+SFT",
+    "D": "+RL",
+}
 ARM_MARKERS = {"A": "o", "B": "s", "C": "^", "D": "D"}
-ARM_SIZES = {"A": 68, "B": 66, "C": 78, "D": 84}
+ARM_SIZES = {"A": 68, "B": 66, "C": 78, "D": 86}
 
 
 def apply_pub_style() -> None:
@@ -193,7 +212,7 @@ def apply_pub_style() -> None:
             "axes.titlesize": 11.5,
             "axes.titleweight": "bold",
             "axes.labelsize": 10.5,
-            "axes.edgecolor": "#333333",
+            "axes.edgecolor": "#4B5563",
             "axes.linewidth": 0.9,
             "axes.spines.top": False,
             "axes.spines.right": False,
@@ -201,27 +220,30 @@ def apply_pub_style() -> None:
             "figure.facecolor": "white",
             "xtick.labelsize": 9.8,
             "ytick.labelsize": 9.8,
-            "xtick.color": "#222222",
-            "ytick.color": "#222222",
+            "xtick.color": "#1F2937",
+            "ytick.color": "#1F2937",
             "legend.fontsize": 9.3,
             "legend.frameon": True,
             "legend.facecolor": "white",
-            "legend.edgecolor": "#CCCCCC",
-            "legend.framealpha": 0.92,
+            "legend.edgecolor": "#D1D5DB",
+            "legend.framealpha": 0.95,
             "grid.linestyle": ":",
             "grid.linewidth": 0.7,
-            "grid.alpha": 0.35,
-            "grid.color": "#888888",
+            "grid.alpha": 0.30,
+            "grid.color": "#9CA3AF",
             "svg.fonttype": "none",
         }
     )
 
 
-def save_fig(fig: plt.Figure, stem: str) -> None:
+def save_fig(fig: plt.Figure, stem: str, *, dpi: int = 300, tight: bool = True) -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for ext in ("png", "svg"):
         path = OUT_DIR / f"{stem}.{ext}"
-        fig.savefig(path, dpi=300, bbox_inches="tight", pad_inches=0.14)
+        if tight:
+            fig.savefig(path, dpi=dpi, bbox_inches="tight", pad_inches=0.14)
+        else:
+            fig.savefig(path, dpi=dpi)
     plt.close(fig)
 
 
@@ -354,8 +376,454 @@ def build_12arm_scoreboard(write_path: Path = SCOREBOARD_12_PATH) -> dict[str, A
     return payload
 
 
+def load_scoreboard(rebuild: bool = False) -> dict[str, Any]:
+    if rebuild or not SCOREBOARD_12_PATH.exists():
+        return build_12arm_scoreboard(SCOREBOARD_12_PATH)
+    return json.loads(SCOREBOARD_12_PATH.read_text(encoding="utf-8"))
+
+
 def index_scoreboard(sb: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     return {(a["model"], a["arm_short"]): a for a in sb["arms"]}
+
+
+def centered_moving_average(values: np.ndarray, window: int = 3) -> np.ndarray:
+    """Edge-aware centered moving average so endpoints use valid neighboring points."""
+    half = window // 2
+    out = np.empty_like(values, dtype=float)
+    n = len(values)
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        out[i] = float(np.mean(values[lo:hi]))
+    return out
+
+
+def _round_half_up_1dp(val: float) -> int:
+    """Round a 1-decimal-place percentage to nearest integer (half-up) for headline callouts."""
+    return int(math.floor(round(val, 1) + 0.5))
+
+
+# --------------------------------------------------------------------------- Hero Card
+
+
+def make_hero_x_card(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
+    """Ultra-minimal 16:9 (2400x1350) technical editorial card for GitHub & X."""
+    glm_a = sb_idx[("GLM-5.3-Flash", "A")]
+    glm_b = sb_idx[("GLM-5.3-Flash", "B")]
+    glm_d = sb_idx[("GLM-5.3-Flash", "D")]
+    ink_a = sb_idx[("Inkling-2-Small", "A")]
+    ink_b = sb_idx[("Inkling-2-Small", "B")]
+    ink_d = sb_idx[("Inkling-2-Small", "D")]
+    opus_a = sb_idx[("Claude Opus 5.5", "A")]
+    opus_b = sb_idx[("Claude Opus 5.5", "B")]
+    neon_a = sb_idx[("Gemini 4 Neon", "A")]
+    neon_b = sb_idx[("Gemini 4 Neon", "B")]
+
+    glm_prompt_lift = _round_half_up_1dp((glm_b["l2_gm_no14"] / glm_a["l2_gm_no14"] - 1.0) * 100.0)
+    glm_rl_lift = _round_half_up_1dp((glm_d["l2_gm_no14"] / glm_a["l2_gm_no14"] - 1.0) * 100.0)
+    ink_rl_lift = _round_half_up_1dp((ink_d["l2_gm_no14"] / ink_a["l2_gm_no14"] - 1.0) * 100.0)
+    opus_lift = _round_half_up_1dp((opus_b["l2_gm_no14"] / opus_a["l2_gm_no14"] - 1.0) * 100.0)
+    neon_lift = _round_half_up_1dp((neon_b["l2_gm_no14"] / neon_a["l2_gm_no14"] - 1.0) * 100.0)
+
+    cost_ratio_neon = neon_a["est_cost_usd"] / glm_d["est_cost_usd"]
+    cost_ratio_opus = opus_a["est_cost_usd"] / glm_d["est_cost_usd"]
+
+    fig = plt.figure(figsize=(12.0, 6.75), facecolor="#FFFFFF")
+    # Reserve clean header on top and legend + footer on bottom
+    ax = fig.add_axes([0.085, 0.215, 0.875, 0.595])
+    ax.set_facecolor("#FFFFFF")
+
+    # Editorial spines & muted dotted grid
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color(C_SPINE)
+    ax.spines["bottom"].set_color(C_SPINE)
+    ax.spines["left"].set_linewidth(1.0)
+    ax.spines["bottom"].set_linewidth(1.0)
+
+    ax.set_xscale("log")
+    ax.set_xlim(0.06, 12.0)
+    ax.set_ylim(0.78, 5.15)
+    ax.grid(True, which="major", linestyle=":", linewidth=0.8, alpha=0.22, color="#6B7280", zorder=0)
+
+    xticks = [0.06, 0.10, 0.25, 0.50, 1.0, 2.5, 5.0, 10.0]
+    xticklabels = ["$0.06", "$0.10", "$0.25", "$0.50", "$1", "$2.50", "$5", "$10"]
+    ax.xaxis.set_major_locator(FixedLocator(xticks))
+    ax.xaxis.set_major_formatter(FixedFormatter(xticklabels))
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.tick_params(axis="x", which="minor", length=0)
+    ax.tick_params(axis="both", which="major", labelsize=10.0, colors="#374151", length=4, width=0.8)
+
+    yticks = [1, 2, 3, 4, 5]
+    ax.set_yticks(yticks)
+    ax.set_yticklabels([f"{y}×" for y in yticks])
+
+    ax.set_xlabel("API Cost per 20-Task Run (USD, log scale)", fontsize=10.8, color="#374151", labelpad=8)
+    ax.set_ylabel("Fused CUDA Kernel Speedup (×)", fontsize=10.8, color="#374151", labelpad=8)
+
+    # Subtle 1.0x baseline line
+    ax.axhline(1.0, color="#9CA3AF", linestyle="--", linewidth=0.95, alpha=0.65, zorder=1)
+    ax.text(
+        11.3,
+        1.06,
+        "1.0× PyTorch eager baseline",
+        ha="right",
+        va="bottom",
+        fontsize=8.6,
+        color="#6B7280",
+    )
+
+    # Subtle zone headers at top of plot
+    ax.text(
+        0.135,
+        4.94,
+        "OPEN 17–18B MoEs",
+        ha="center",
+        va="top",
+        fontsize=8.8,
+        fontweight="bold",
+        color="#6B7280",
+    )
+    ax.text(
+        5.2,
+        4.94,
+        "FRONTIER MODELS",
+        ha="center",
+        va="top",
+        fontsize=8.8,
+        fontweight="bold",
+        color="#6B7280",
+    )
+
+    # Horizontal parity line from GLM +RL across to cold Neon Base / Opus Base
+    parity_y = glm_d["l2_gm_no14"]
+    ax.plot(
+        [glm_d["est_cost_usd"], neon_a["est_cost_usd"]],
+        [parity_y, neon_a["l2_gm_no14"]],
+        color="#6B7280",
+        linestyle=":",
+        linewidth=1.35,
+        alpha=0.72,
+        zorder=2,
+    )
+
+    # Single crisp parity callout badge in the wide middle space (clear of Opus +Prompt)
+    ax.annotate(
+        f"Same L2 speedup as cold frontier\n{cost_ratio_neon:.0f}× cheaper than Neon · {cost_ratio_opus:.0f}× cheaper than Opus",
+        xy=(0.74, parity_y),
+        xytext=(0.74, 3.84),
+        ha="center",
+        va="center",
+        fontsize=9.5,
+        fontweight="bold",
+        color=C_INK_TEXT,
+        bbox=dict(
+            boxstyle="round,pad=0.52",
+            facecolor="#F9FAFB",
+            edgecolor="#D1D5DB",
+            linewidth=1.0,
+        ),
+        arrowprops=dict(
+            arrowstyle="-|>,head_length=0.45,head_width=0.22",
+            color="#6B7280",
+            lw=1.1,
+            shrinkA=4,
+            shrinkB=4,
+        ),
+        zorder=5,
+    )
+
+    # --- Left zone: Open MoEs ---
+    for model_name, a_pt, b_pt, d_pt in [
+        ("GLM-5.3-Flash", glm_a, glm_b, glm_d),
+        ("Inkling-2-Small", ink_a, ink_b, ink_d),
+    ]:
+        col = MODEL_COLORS[model_name]
+        # Faint dotted arrow: Base -> +Prompt
+        ax.annotate(
+            "",
+            xy=(b_pt["est_cost_usd"], b_pt["l2_gm_no14"]),
+            xytext=(a_pt["est_cost_usd"], a_pt["l2_gm_no14"]),
+            arrowprops=dict(
+                arrowstyle="-|>,head_length=0.36,head_width=0.18",
+                color=col,
+                lw=1.25,
+                ls=":",
+                alpha=0.42,
+                shrinkA=6,
+                shrinkB=6,
+            ),
+            zorder=2,
+        )
+        # Bold crisp arrow: Base -> +RL
+        ax.annotate(
+            "",
+            xy=(d_pt["est_cost_usd"], d_pt["l2_gm_no14"]),
+            xytext=(a_pt["est_cost_usd"], a_pt["l2_gm_no14"]),
+            arrowprops=dict(
+                arrowstyle="-|>,head_length=0.58,head_width=0.28",
+                color=col,
+                lw=2.5,
+                alpha=0.92,
+                shrinkA=6,
+                shrinkB=9,
+            ),
+            zorder=3,
+        )
+        # Base circle
+        ax.scatter(
+            a_pt["est_cost_usd"],
+            a_pt["l2_gm_no14"],
+            marker="o",
+            s=62,
+            color=col,
+            edgecolors="white",
+            linewidths=1.0,
+            zorder=4,
+        )
+        # Faded +Prompt square
+        ax.scatter(
+            b_pt["est_cost_usd"],
+            b_pt["l2_gm_no14"],
+            marker="s",
+            s=56,
+            color=col,
+            alpha=0.45,
+            edgecolors="white",
+            linewidths=0.9,
+            zorder=4,
+        )
+        # Bold +RL diamond
+        ax.scatter(
+            d_pt["est_cost_usd"],
+            d_pt["l2_gm_no14"],
+            marker="D",
+            s=128,
+            color=col,
+            edgecolors="white",
+            linewidths=1.2,
+            zorder=5,
+        )
+
+    # Open MoE annotations (spaced cleanly, zero overlap)
+    ax.annotate(
+        f"GLM +RL (+{glm_rl_lift}%)\n{glm_d['l2_gm_no14']:.2f}×  ·  ${glm_d['est_cost_usd']:.2f}",
+        xy=(glm_d["est_cost_usd"], glm_d["l2_gm_no14"]),
+        xytext=(-6, 16),
+        textcoords="offset points",
+        ha="left",
+        va="bottom",
+        fontsize=10.0,
+        fontweight="bold",
+        color=C_GLM,
+        zorder=6,
+    )
+    ax.annotate(
+        f"Inkling +RL (+{ink_rl_lift}%)\n{ink_d['l2_gm_no14']:.2f}×  ·  ${ink_d['est_cost_usd']:.2f}",
+        xy=(ink_d["est_cost_usd"], ink_d["l2_gm_no14"]),
+        xytext=(11, -11),
+        textcoords="offset points",
+        ha="left",
+        va="top",
+        fontsize=10.0,
+        fontweight="bold",
+        color=C_INK,
+        zorder=6,
+    )
+    ax.annotate(
+        "GLM Base",
+        xy=(glm_a["est_cost_usd"], glm_a["l2_gm_no14"]),
+        xytext=(-8, 0),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        fontsize=8.6,
+        color=C_GLM,
+    )
+    ax.annotate(
+        f"+Prompt (+{glm_prompt_lift}%)",
+        xy=(glm_b["est_cost_usd"], glm_b["l2_gm_no14"]),
+        xytext=(8, 4),
+        textcoords="offset points",
+        ha="left",
+        va="bottom",
+        fontsize=8.5,
+        color=C_GLM,
+        alpha=0.78,
+    )
+    ax.annotate(
+        "Inkling Base",
+        xy=(ink_a["est_cost_usd"], ink_a["l2_gm_no14"]),
+        xytext=(-2, -13),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=8.6,
+        color=C_INK,
+    )
+    ax.annotate(
+        "+Prompt",
+        xy=(ink_b["est_cost_usd"], ink_b["l2_gm_no14"]),
+        xytext=(8, 0),
+        textcoords="offset points",
+        ha="left",
+        va="center",
+        fontsize=8.5,
+        color=C_INK,
+        alpha=0.78,
+    )
+
+    # --- Right zone: Frontier models ---
+    for model_name, a_pt, b_pt in [
+        ("Claude Opus 5.5", opus_a, opus_b),
+        ("Gemini 4 Neon", neon_a, neon_b),
+    ]:
+        col = MODEL_COLORS[model_name]
+        ax.annotate(
+            "",
+            xy=(b_pt["est_cost_usd"], b_pt["l2_gm_no14"]),
+            xytext=(a_pt["est_cost_usd"], a_pt["l2_gm_no14"]),
+            arrowprops=dict(
+                arrowstyle="-|>,head_length=0.58,head_width=0.28",
+                color=col,
+                lw=2.5,
+                alpha=0.92,
+                shrinkA=7,
+                shrinkB=9,
+            ),
+            zorder=3,
+        )
+        ax.scatter(
+            a_pt["est_cost_usd"],
+            a_pt["l2_gm_no14"],
+            marker="o",
+            s=82,
+            color=col,
+            edgecolors="white",
+            linewidths=1.0,
+            zorder=4,
+        )
+        ax.scatter(
+            b_pt["est_cost_usd"],
+            b_pt["l2_gm_no14"],
+            marker="s",
+            s=115,
+            color=col,
+            edgecolors="white",
+            linewidths=1.2,
+            zorder=5,
+        )
+
+    # Frontier annotations
+    ax.annotate(
+        f"Opus 5.5 Base\n{opus_a['l2_gm_no14']:.2f}×  ·  ${opus_a['est_cost_usd']:.2f}",
+        xy=(opus_a["est_cost_usd"], opus_a["l2_gm_no14"]),
+        xytext=(-10, -14),
+        textcoords="offset points",
+        ha="right",
+        va="top",
+        fontsize=9.2,
+        color=C_OPUS,
+        zorder=6,
+    )
+    ax.annotate(
+        f"Opus +Prompt (+{opus_lift}%)\n{opus_b['l2_gm_no14']:.2f}×  ·  ${opus_b['est_cost_usd']:.2f}",
+        xy=(opus_b["est_cost_usd"], opus_b["l2_gm_no14"]),
+        xytext=(-10, 10),
+        textcoords="offset points",
+        ha="right",
+        va="bottom",
+        fontsize=10.0,
+        fontweight="bold",
+        color=C_OPUS,
+        zorder=6,
+    )
+    ax.annotate(
+        f"Gemini 4 Neon Base\n{neon_a['l2_gm_no14']:.2f}×  ·  ${neon_a['est_cost_usd']:.2f}",
+        xy=(neon_a["est_cost_usd"], neon_a["l2_gm_no14"]),
+        xytext=(0, -14),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=9.2,
+        color=C_NEON,
+        zorder=6,
+    )
+    ax.annotate(
+        f"Neon +Prompt (+{neon_lift}%)\n{neon_b['l2_gm_no14']:.2f}×  ·  ${neon_b['est_cost_usd']:.2f}",
+        xy=(neon_b["est_cost_usd"], neon_b["l2_gm_no14"]),
+        xytext=(-13, 0),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        fontsize=10.0,
+        fontweight="bold",
+        color=C_NEON,
+        zorder=6,
+    )
+
+    # --- Clean left-aligned Header Block ---
+    fig.text(
+        0.045,
+        0.925,
+        "RL-Trained Open Models Match Frontier GPU Kernels at 32–82× Lower Cost",
+        ha="left",
+        va="top",
+        fontsize=17.5,
+        fontweight="bold",
+        color=C_INK_TEXT,
+    )
+    fig.text(
+        0.045,
+        0.868,
+        "Prompting helps frontier models (+34% to +68%). Open 17–18B MoEs need verifier-grounded RL (+116% to +131%).",
+        ha="left",
+        va="top",
+        fontsize=11.0,
+        color=C_SLATE,
+    )
+
+    # --- Clean Minimal Legend at Bottom ---
+    legend_handles = [
+        Line2D([0], [0], color="none", label="Open MoEs:"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.0, label="Base"),
+        Line2D([0], [0], marker="s", color="none", markerfacecolor="#4B5563", alpha=0.45, markeredgecolor="white", markersize=6.8, label="+Prompt"),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.5, label="+RL"),
+        Line2D([0], [0], color="none", label="   |   Frontier:"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.0, label="Base"),
+        Line2D([0], [0], marker="s", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.4, label="+Prompt & KB"),
+    ]
+    leg = fig.legend(
+        handles=legend_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.50, 0.068),
+        ncol=7,
+        frameon=False,
+        columnspacing=0.9,
+        handletextpad=0.35,
+        handlelength=1.0,
+        fontsize=9.4,
+    )
+    for txt in leg.get_texts():
+        if txt.get_text().strip().endswith(":"):
+            txt.set_fontweight("bold")
+            txt.set_color("#374151")
+        else:
+            txt.set_color("#4B5563")
+
+    # --- 1-Line Subtle Muted Footer ---
+    fig.text(
+        0.50,
+        0.025,
+        "infer-climb  ·  9 held-out multi-op CUDA kernels on NVIDIA L4 (3 turns/task)  ·  Anti-hacked paired GPU verifier",
+        ha="center",
+        va="bottom",
+        fontsize=8.8,
+        color="#6B7280",
+    )
+
+    # Exact 2400x1350 (16:9) PNG + vector SVG
+    save_fig(fig, "hero_x_card", dpi=200, tight=False)
 
 
 # --------------------------------------------------------------------------- Fig 1
@@ -373,47 +841,47 @@ def make_fig1_pareto(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
         },
     }
 
-    fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.6), sharex=True)
+    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.9), sharex=True)
 
     panels = [
         (
             axes[0],
             "gm_no14",
-            "(a) Held-Out Overall Speedup (19 ops, excl. #14)",
+            "(a) Overall Speedup (19 Held-Out Kernels)",
             "Geomean Speedup (×)",
-            (0.92, 2.14),
+            (0.92, 2.16),
             {
                 ("GLM-5.3-Flash", "A"): (-10, 0, "right", "center", True),
-                ("GLM-5.3-Flash", "B"): (0, 10, "center", "bottom", False),
+                ("GLM-5.3-Flash", "B"): (-6, 10, "center", "bottom", False),
                 ("GLM-5.3-Flash", "C"): (-10, -2, "right", "center", False),
                 ("GLM-5.3-Flash", "D"): (10, 2, "left", "center", True),
-                ("Inkling-2-Small", "A"): (0, -12, "center", "top", True),
-                ("Inkling-2-Small", "B"): (0, -11, "center", "top", False),
-                ("Inkling-2-Small", "C"): (-10, -1, "right", "center", False),
+                ("Inkling-2-Small", "A"): (0, -13, "center", "top", True),
+                ("Inkling-2-Small", "B"): (0, -12, "center", "top", False),
+                ("Inkling-2-Small", "C"): (-10, -2, "right", "center", False),
                 ("Inkling-2-Small", "D"): (10, 3, "left", "center", True),
             },
         ),
         (
             axes[1],
             "l2_gm_no14",
-            "(b) Hard L2 Fused Kernel Speedup (9 ops, excl. #14)",
-            "L2 Geomean Speedup (×)",
-            (0.85, 3.05),
+            "(b) Fused Kernel Speedup (9 Multi-Op Kernels)",
+            "Fused Geomean Speedup (×)",
+            (0.85, 3.08),
             {
-                ("GLM-5.3-Flash", "A"): (8, 9, "left", "bottom", True),
-                ("GLM-5.3-Flash", "B"): (0, 10, "center", "bottom", False),
+                ("GLM-5.3-Flash", "A"): (-10, 9, "right", "bottom", True),
+                ("GLM-5.3-Flash", "B"): (-6, 10, "center", "bottom", False),
                 ("GLM-5.3-Flash", "C"): (-10, -4, "right", "top", False),
                 ("GLM-5.3-Flash", "D"): (10, 2, "left", "center", True),
                 ("Inkling-2-Small", "A"): (-10, 0, "right", "center", True),
-                ("Inkling-2-Small", "B"): (0, -11, "center", "top", False),
-                ("Inkling-2-Small", "C"): (8, 8, "left", "bottom", False),
+                ("Inkling-2-Small", "B"): (0, -12, "center", "top", False),
+                ("Inkling-2-Small", "C"): (9, 8, "left", "bottom", False),
                 ("Inkling-2-Small", "D"): (-10, -2, "right", "center", True),
             },
         ),
     ]
 
     for ax, metric, title, ylabel, ylim, offsets in panels:
-        ax.axhline(1.0, color="#666666", linestyle="--", linewidth=1.0, zorder=1)
+        ax.axhline(1.0, color="#6B7280", linestyle="--", linewidth=1.0, zorder=1)
         ax.grid(True, zorder=0)
 
         for model_name, cfg in series.items():
@@ -449,7 +917,8 @@ def make_fig1_pareto(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
                     zorder=4,
                 )
                 dx, dy, ha, va, show_val = offsets[(model_name, arm_code)]
-                lbl = f"{arm_code} ({y:.2f}×)" if show_val else arm_code
+                short_name = ARM_SHORT_PLAIN[arm_code]
+                lbl = f"{short_name} ({y:.2f}×)" if show_val else short_name
                 weight = "bold" if arm_code == "D" else "normal"
                 ax.annotate(
                     lbl,
@@ -458,7 +927,7 @@ def make_fig1_pareto(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
                     textcoords="offset points",
                     ha=ha,
                     va=va,
-                    fontsize=8.8 if show_val else 9.0,
+                    fontsize=8.6 if show_val else 8.6,
                     fontweight=weight,
                     color=color,
                     zorder=5,
@@ -472,14 +941,14 @@ def make_fig1_pareto(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
             ha="right",
             va="top",
             fontsize=8.5,
-            color="#444444",
-            bbox=dict(boxstyle="round,pad=0.3", facecolor="#F7F7F7", edgecolor="#DDDDDD", lw=0.7),
+            color="#4B5563",
+            bbox=dict(boxstyle="round,pad=0.3", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.7),
         )
 
         ax.set_title(title, pad=10)
         ax.set_xlabel("Total Inference Tokens (k)")
         ax.set_ylabel(ylabel)
-        ax.set_xlim(150, 495)
+        ax.set_xlim(125, 505)
         ax.set_ylim(*ylim)
 
     model_handles = [
@@ -487,21 +956,31 @@ def make_fig1_pareto(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
         Line2D([0], [0], color=C_INK, lw=2.2, label="Inkling-2-Small (594B / 17B active)"),
     ]
     arm_handles = [
-        Line2D([0], [0], marker="o", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.5, label="A: Base"),
-        Line2D([0], [0], marker="s", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.2, label="B: Prompt + lxe RAG"),
-        Line2D([0], [0], marker="^", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=8.0, label="C: Baked SFT"),
-        Line2D([0], [0], marker="D", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.2, label="D: CISPO RL"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.5, label=ARM_PLAIN["A"]),
+        Line2D([0], [0], marker="s", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.2, label=ARM_PLAIN["B"]),
+        Line2D([0], [0], marker="^", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=8.0, label=ARM_PLAIN["C"]),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.2, label=ARM_PLAIN["D"]),
     ]
     fig.legend(
         handles=model_handles + arm_handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, -0.06),
-        ncol=3,
-        columnspacing=1.6,
-        handletextpad=0.6,
+        bbox_to_anchor=(0.5, 0.01),
+        ncol=6,
+        columnspacing=1.2,
+        handletextpad=0.5,
+        fontsize=8.8,
+    )
+    fig.text(
+        0.5,
+        -0.035,
+        OUTLIER_FOOTNOTE,
+        ha="center",
+        va="top",
+        fontsize=8.4,
+        color="#6B7280",
     )
 
-    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    fig.tight_layout(rect=(0, 0.08, 1, 1))
     save_fig(fig, "fig1_pareto_frontier")
 
 
@@ -530,36 +1009,30 @@ def make_fig2_per_task_l2(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None
     width = 0.19
     offsets = [-1.5 * width, -0.5 * width, 0.5 * width, 1.5 * width]
     arm_order = ["A", "B", "C", "D"]
+    arm_labels = [ARM_PLAIN[a] for a in arm_order]
 
-    fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(11.5, 6.4), sharex=True)
+    fig, (ax_top, ax_bot) = plt.subplots(2, 1, figsize=(11.5, 6.5), sharex=True)
 
     panel_specs = [
         (
             ax_top,
-            "GLM-5.3-Flash — Held-Out L2 Fused Kernel Speedups (NVIDIA L4)",
+            "GLM-5.3-Flash — Fused Kernel Speedups (9 Multi-Op Kernels, NVIDIA L4)",
             glm_data,
             [C_GRAY_A, C_GRAY_B, C_GLM_C, C_GLM],
             5.6,
         ),
         (
             ax_bot,
-            "Inkling-2-Small — Held-Out L2 Fused Kernel Speedups (NVIDIA L4)",
+            "Inkling-2-Small — Fused Kernel Speedups (9 Multi-Op Kernels, NVIDIA L4)",
             ink_data,
             [C_GRAY_A, C_GRAY_B, C_INK_C, C_INK],
-            6.4,
+            6.5,
         ),
-    ]
-
-    arm_labels = [
-        "A: Base",
-        "B: Prompt + lxe RAG",
-        "C: Baked SFT",
-        "D: CISPO RL",
     ]
 
     for ax, title, data_map, colors, ymax in panel_specs:
         ax.grid(axis="y", zorder=0)
-        ax.axhline(1.0, color="#444444", linestyle="--", linewidth=1.0, zorder=2)
+        ax.axhline(1.0, color="#6B7280", linestyle="--", linewidth=1.0, zorder=2)
 
         for idx, (arm, col, lbl) in enumerate(zip(arm_order, colors, arm_labels)):
             vals = [data_map[arm][t] for t in tasks]
@@ -595,18 +1068,20 @@ def make_fig2_per_task_l2(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None
         ax.set_title(title, loc="left", pad=8)
         ax.set_ylabel("Best Speedup (×)")
         ax.set_ylim(0.0, ymax)
-        ax.legend(loc="upper left", ncol=4, fontsize=8.8, columnspacing=1.2, handlelength=1.4)
+        ax.legend(loc="upper left", ncol=4, fontsize=8.9, columnspacing=1.4, handlelength=1.4)
 
     ax_bot.set_xticks(x)
     ax_bot.set_xticklabels([L2_SHORT_LABELS[t] for t in tasks], fontsize=8.8)
     ax_bot.tick_params(axis="x", pad=5)
 
     fig.text(
-        0.01,
+        0.5,
         -0.01,
-        "Note: 9 non-outlier KernelBench L2 tasks shown (3 turns/task). Excludes #14 (14_Gemm_Divide_Sum_Scaling; algebraic GEMM-to-GEMV collapse, 12.5×–90.8×).",
-        fontsize=8.6,
-        color="#555555",
+        OUTLIER_FOOTNOTE,
+        ha="center",
+        va="top",
+        fontsize=8.5,
+        color="#6B7280",
     )
 
     fig.tight_layout(h_pad=1.6, rect=(0, 0.02, 1, 1))
@@ -614,6 +1089,10 @@ def make_fig2_per_task_l2(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None
 
 
 # --------------------------------------------------------------------------- Fig 3
+
+
+def _fmt_cutoffs(n: int) -> str:
+    return "1 cutoff" if n == 1 else f"{n} cutoffs"
 
 
 def make_fig3_rl_and_traps(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
@@ -626,33 +1105,35 @@ def make_fig3_rl_and_traps(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> Non
     keep_pct = np.array([float(r["keep_rate"]) * 100.0 for r in rl_rows])
     crash_pct = np.array([float(r["crash_rate"]) * 100.0 for r in rl_rows])
 
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(10.8, 4.5))
+    keep_ma = centered_moving_average(keep_pct, window=3)
+    crash_ma = centered_moving_average(crash_pct, window=3)
 
-    # --- Panel (a): OOD Serving Trap Suite ---
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(11.4, 4.7))
+
+    # --- Panel (a): GPU Systems Triage (30 Unseen Hopper Cases) ---
     arm_x = np.arange(4)
-    arm_names = ["A\nBase", "B\nPrompt+RAG", "C\nBaked SFT", "D\nCISPO RL"]
+    arm_names = ["Base", "+Prompt & KB", "+SFT", "+RL"]
 
     ax_l.grid(True, zorder=0)
 
-    # Subtle frontier reference line (Opus 5.5 & Gemini 4 Neon: both 93.3%, 0 trunc)
     ax_l.axhline(
         frontier_ref_pct,
-        color="#555555",
+        color="#6B7280",
         linestyle="--",
         linewidth=1.1,
-        alpha=0.72,
+        alpha=0.75,
         zorder=2,
     )
     ax_l.text(
-        3.40,
-        frontier_ref_pct + 0.85,
-        f"Frontier ref: Opus 5.5 & Gemini 4 Neon ({frontier_ref_pct:.1f}%, 0 trunc)",
+        3.42,
+        frontier_ref_pct + 0.9,
+        f"Frontier ceiling: Opus 5.5 & Gemini 4 Neon ({frontier_ref_pct:.1f}%, 0 cutoffs)",
         ha="right",
         va="bottom",
-        fontsize=7.9,
-        color="#444444",
+        fontsize=7.8,
+        color="#4B5563",
         style="italic",
-        bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.85),
+        bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.88),
         zorder=5,
     )
 
@@ -665,9 +1146,9 @@ def make_fig3_rl_and_traps(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> Non
         arm_x - 0.025,
         glm_acc,
         color=C_GLM,
-        lw=2.0,
+        lw=2.1,
         marker="o",
-        markersize=7.5,
+        markersize=7.6,
         markeredgecolor="white",
         markeredgewidth=0.9,
         label="GLM-5.3-Flash",
@@ -677,91 +1158,90 @@ def make_fig3_rl_and_traps(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> Non
         arm_x + 0.025,
         ink_acc,
         color=C_INK,
-        lw=2.0,
+        lw=2.1,
         marker="D",
-        markersize=6.8,
+        markersize=6.9,
         markeredgecolor="white",
         markeredgewidth=0.9,
         label="Inkling-2-Small",
         zorder=4,
     )
 
-    # Non-overlapping annotations with truncation counts
+    # Non-overlapping annotations with cutoff counts
     ax_l.annotate(
-        f"{glm_acc[0]:.1f}%\n({glm_tr[0]} trunc)",
+        f"{glm_acc[0]:.1f}%\n({_fmt_cutoffs(glm_tr[0])})",
         xy=(0 - 0.025, glm_acc[0]),
-        xytext=(0, 10),
+        xytext=(4, 10),
         textcoords="offset points",
         ha="center",
         va="bottom",
-        fontsize=8.2,
+        fontsize=8.1,
         color=C_GLM,
         fontweight="bold",
     )
     ax_l.annotate(
-        f"{ink_acc[0]:.1f}%\n({ink_tr[0]} trunc)",
+        f"{ink_acc[0]:.1f}%\n({_fmt_cutoffs(ink_tr[0])})",
         xy=(0 + 0.025, ink_acc[0]),
-        xytext=(-10, -14),
+        xytext=(-4, -14),
         textcoords="offset points",
         ha="center",
         va="top",
-        fontsize=8.2,
+        fontsize=8.1,
         color=C_INK,
         fontweight="bold",
     )
     ax_l.annotate(
-        f"{glm_acc[1]:.1f}%\n({glm_tr[1]} trunc)",
+        f"{glm_acc[1]:.1f}%\n({_fmt_cutoffs(glm_tr[1])})",
         xy=(1 - 0.025, glm_acc[1]),
-        xytext=(10, 15),
+        xytext=(12, 16),
         textcoords="offset points",
         ha="center",
         va="bottom",
-        fontsize=8.2,
+        fontsize=8.1,
         color=C_GLM,
         fontweight="bold",
     )
     ax_l.annotate(
-        f"{ink_acc[1]:.1f}%\n({ink_tr[1]} trunc)",
+        f"{ink_acc[1]:.1f}%\n({_fmt_cutoffs(ink_tr[1])})",
         xy=(1 + 0.025, ink_acc[1]),
-        xytext=(0, -11),
+        xytext=(0, -12),
         textcoords="offset points",
         ha="center",
         va="top",
-        fontsize=8.2,
+        fontsize=8.1,
         color=C_INK,
         fontweight="bold",
     )
     ax_l.annotate(
-        f"Both: {glm_acc[2]:.1f}%\n(0 trunc)",
+        f"Both: {glm_acc[2]:.1f}%\n(0 cutoffs)",
         xy=(2, glm_acc[2]),
         xytext=(6, -15),
         textcoords="offset points",
         ha="left",
         va="top",
-        fontsize=8.2,
-        color="#333333",
+        fontsize=8.1,
+        color="#374151",
         fontweight="bold",
     )
-    # Place D pill cleanly below D (y=90.0 -> ~84.5-88.0), well clear of the 93.3% frontier line and legend
     ax_l.annotate(
-        f"Both: {glm_acc[3]:.1f}%\n(0 trunc)",
+        f"Both: {glm_acc[3]:.1f}%\n(0 cutoffs)",
         xy=(3, glm_acc[3]),
-        xytext=(-4, -14),
+        xytext=(-6, -14),
         textcoords="offset points",
         ha="center",
         va="top",
-        fontsize=8.3,
-        color="#111111",
+        fontsize=8.2,
+        color=C_INK_TEXT,
         fontweight="bold",
-        bbox=dict(boxstyle="round,pad=0.22", facecolor="#F4F8F4", edgecolor=C_GREEN, lw=0.8),
+        bbox=dict(boxstyle="round,pad=0.24", facecolor="#F4F8F4", edgecolor=C_GREEN, lw=0.85),
     )
 
-    ax_l.set_title("(a) OOD OKC Serving Trap Suite (30 traps × 3)", pad=10)
-    ax_l.set_ylabel("Accuracy (%)")
+    ax_l.set_title("(a) GPU Systems Triage (30 Unseen Hopper Cases)", pad=10)
+    ax_l.set_ylabel("Triage Accuracy: Keep / Fix Bug / Reject (%)")
     ax_l.set_xticks(arm_x)
     ax_l.set_xticklabels(arm_names)
-    ax_l.set_xlim(-0.52, 3.48)
-    ax_l.set_ylim(72.0, 101.5)
+    ax_l.set_xlim(-0.52, 3.50)
+    ax_l.set_ylim(72.0, 102.0)
     ax_l.legend(loc="lower right")
     ax_l.text(
         0.03,
@@ -769,103 +1249,156 @@ def make_fig3_rl_and_traps(sb_idx: dict[tuple[str, str], dict[str, Any]]) -> Non
         "Majority baseline: 46.7%",
         transform=ax_l.transAxes,
         fontsize=8.2,
-        color="#666666",
+        color="#6B7280",
     )
 
-    # --- Panel (b): In-Training CISPO RL Dynamics (Inkling-2-Small) ---
+    # --- Panel (b): Live-GPU RL Progress (Inkling-2-Small) ---
     ax_r.grid(True, zorder=0)
 
+    # Faint raw per-step curves & markers behind smoothed trends
     ax_r.plot(
         steps,
         keep_pct,
         color=C_GREEN,
-        lw=2.0,
+        lw=1.1,
+        alpha=0.25,
         marker="o",
-        markersize=5.6,
-        markeredgecolor="white",
-        markeredgewidth=0.7,
-        label="Verified Keep Rate (%)",
-        zorder=3,
+        markersize=4.2,
+        zorder=2,
     )
     ax_r.plot(
         steps,
         crash_pct,
         color=C_INK,
-        lw=2.0,
+        lw=1.1,
+        alpha=0.25,
         marker="s",
-        markersize=5.2,
-        markeredgecolor="white",
-        markeredgewidth=0.7,
-        label="Harness Crash Rate (%)",
-        zorder=3,
+        markersize=4.0,
+        zorder=2,
+    )
+
+    # Bold 3-step moving average primary curves
+    ax_r.plot(
+        steps,
+        keep_ma,
+        color=C_GREEN,
+        lw=2.6,
+        label="Verified Speedups (Beat Baseline)",
+        zorder=4,
+    )
+    ax_r.plot(
+        steps,
+        crash_ma,
+        color=C_INK,
+        lw=2.6,
+        label="Crashing / Broken Kernels",
+        zorder=4,
+    )
+
+    # Highlight exact start (step 1) & end (step 16) raw points so annotations anchor crisply
+    ax_r.scatter(
+        [steps[0], steps[-1]],
+        [keep_pct[0], keep_pct[-1]],
+        color=C_GREEN,
+        s=44,
+        edgecolors="white",
+        linewidths=0.9,
+        zorder=5,
+    )
+    ax_r.scatter(
+        [steps[0], steps[-1]],
+        [crash_pct[0], crash_pct[-1]],
+        color=C_INK,
+        s=42,
+        marker="s",
+        edgecolors="white",
+        linewidths=0.9,
+        zorder=5,
     )
 
     ax_r.annotate(
-        f"{keep_pct[0]:.1f}%",
+        f"{keep_pct[0]:.0f}%",
         xy=(steps[0], keep_pct[0]),
-        xytext=(0, 14),
+        xytext=(-1, 16),
         textcoords="offset points",
         ha="left",
         va="bottom",
-        fontsize=8.4,
+        fontsize=9.0,
         fontweight="bold",
         color=C_GREEN,
     )
     ax_r.annotate(
-        f"{keep_pct[-1]:.1f}%",
+        f"{keep_pct[-1]:.0f}%",
         xy=(steps[-1], keep_pct[-1]),
-        xytext=(-9, 0),
+        xytext=(-9, 1),
         textcoords="offset points",
         ha="right",
         va="center",
-        fontsize=8.8,
+        fontsize=9.2,
         fontweight="bold",
         color=C_GREEN,
     )
     ax_r.annotate(
-        f"{crash_pct[0]:.1f}%",
+        f"{crash_pct[0]:.0f}%",
         xy=(steps[0], crash_pct[0]),
-        xytext=(3, -11),
+        xytext=(4, -10),
         textcoords="offset points",
         ha="left",
         va="top",
-        fontsize=8.4,
+        fontsize=9.0,
         fontweight="bold",
         color=C_INK,
     )
     ax_r.annotate(
-        f"{crash_pct[-1]:.1f}%",
+        f"{crash_pct[-1]:.0f}%",
         xy=(steps[-1], crash_pct[-1]),
-        xytext=(-8, -4),
+        xytext=(-9, -1),
         textcoords="offset points",
         ha="right",
         va="center",
-        fontsize=8.8,
+        fontsize=9.2,
         fontweight="bold",
         color=C_INK,
     )
 
+    crash_drop = crash_pct[0] / crash_pct[-1]
     ax_r.text(
         0.04,
         0.95,
-        f"Step 1 → 16\nKeep:  {keep_pct[0]:.1f}% → {keep_pct[-1]:.1f}%\nCrash: {crash_pct[0]:.1f}% → {crash_pct[-1]:.1f}%",
+        (
+            f"16 steps on live L4 GPUs\n"
+            f"Valid speedups: {keep_pct[0]:.0f}% → {keep_pct[-1]:.0f}%\n"
+            f"Crash rate: {crash_pct[0]:.0f}% → {crash_pct[-1]:.0f}% ({crash_drop:.0f}× drop)"
+        ),
         transform=ax_r.transAxes,
         ha="left",
         va="top",
         fontsize=8.3,
-        color="#222222",
-        bbox=dict(boxstyle="round,pad=0.30", facecolor="#F7F7F7", edgecolor="#DDDDDD", lw=0.7),
+        color=C_INK_TEXT,
+        bbox=dict(boxstyle="round,pad=0.34", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.75),
+        zorder=6,
     )
 
-    ax_r.set_title("(b) CISPO RL Training Dynamics (Inkling-2-Small)", pad=10)
-    ax_r.set_xlabel("CISPO RL Step (4 tasks × 4 rollouts × 2 turns)")
-    ax_r.set_ylabel("Turn Outcome Rate (%)")
-    ax_r.set_xticks([1, 4, 8, 12, 16])
-    ax_r.set_xlim(0.2, 16.8)
-    ax_r.set_ylim(-5.0, 82.0)
-    ax_r.legend(loc="upper center", bbox_to_anchor=(0.62, 0.99), fontsize=8.4)
+    ax_r.text(
+        0.97,
+        0.04,
+        "Bold: 3-step avg · Faint: per-step",
+        transform=ax_r.transAxes,
+        ha="right",
+        va="bottom",
+        fontsize=7.8,
+        color="#6B7280",
+    )
 
-    fig.tight_layout(w_pad=2.2)
+    ax_r.set_title("(b) Live-GPU RL Progress (Inkling-2-Small)", pad=10)
+    ax_r.set_xlabel("RL Training Step (32 live GPU trials/step)")
+    ax_r.set_ylabel("Share of Generated Kernels (%)")
+    ax_r.set_xticks([1, 4, 8, 12, 16])
+    ax_r.set_xlim(0.2, 16.9)
+    ax_r.set_ylim(-5.0, 82.0)
+    ax_r.legend(loc="upper right", fontsize=8.3, bbox_to_anchor=(0.99, 0.98))
+
+    fig.tight_layout(w_pad=2.4)
     save_fig(fig, "fig3_rl_dynamics_and_traps")
 
 
@@ -886,7 +1419,7 @@ def compute_pareto_envelope(points: list[tuple[float, float]]) -> list[tuple[flo
 
 def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, str], dict[str, Any]]) -> None:
     arms = sb["arms"]
-    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(11.6, 4.9), sharex=True)
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.0, 5.2), sharex=True)
 
     xticks = [0.05, 0.10, 0.25, 0.50, 1.0, 2.0, 5.0, 10.0]
     xticklabels = ["$0.05", "$0.10", "$0.25", "$0.50", "$1", "$2", "$5", "$10"]
@@ -895,41 +1428,38 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         (
             ax_a,
             "gm_no14",
-            "(a) Overall Held-Out Speedup (19 ops, excl. #14)",
+            "(a) Overall Speedup (19 Held-Out Kernels)",
             "Geomean Speedup (×)",
-            (0.90, 3.24),
+            (0.90, 3.26),
         ),
         (
             ax_b,
             "l2_gm_no14",
-            "(b) Hard L2 Fused Kernel Speedup (9 ops, excl. #14)",
-            "L2 Geomean Speedup (×)",
-            (0.75, 5.08),
+            "(b) Fused Kernel Speedup (9 Multi-Op Kernels)",
+            "Fused Geomean Speedup (×)",
+            (0.75, 5.10),
         ),
     ]
 
     for ax, metric, title, ylabel, ylim in panels:
         ax.set_xscale("log")
-        ax.axhline(1.0, color="#666666", linestyle="--", linewidth=0.95, zorder=1)
+        ax.axhline(1.0, color="#6B7280", linestyle="--", linewidth=0.95, zorder=1)
         ax.grid(True, which="major", zorder=0)
 
-        # Empirical Pareto frontier envelope (computed directly from the 12 points)
+        # Empirical Pareto frontier envelope
         pts = [(float(a["est_cost_usd"]), float(a[metric])) for a in arms]
         envelope = compute_pareto_envelope(pts)
-        env_x = [p[0] for p in envelope]
-        env_y = [p[1] for p in envelope]
         ax.plot(
-            env_x,
-            env_y,
-            color="#666666",
+            [p[0] for p in envelope],
+            [p[1] for p in envelope],
+            color="#6B7280",
             linestyle="--",
             linewidth=1.35,
             alpha=0.72,
             zorder=2,
         )
 
-        # Directional arrows: A -> D on open MoEs, A -> B on frontier models,
-        # plus subtle A -> B connectors on open MoEs to contrast prompt-stuffing vs baking
+        # Open MoE arrows: Base -> +Prompt (faint dotted) & Base -> +RL (bold)
         for open_model in ("GLM-5.3-Flash", "Inkling-2-Small"):
             col = MODEL_COLORS[open_model]
             a_pt = sb_idx[(open_model, "A")]
@@ -958,13 +1488,14 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
                     arrowstyle="-|>,head_length=0.45,head_width=0.22",
                     color=col,
                     lw=1.7,
-                    alpha=0.78,
+                    alpha=0.80,
                     shrinkA=6,
                     shrinkB=7,
                 ),
                 zorder=3,
             )
 
+        # Frontier arrows: Base -> +Prompt & KB
         for frontier_model in ("Claude Opus 5.5", "Gemini 4 Neon"):
             col = MODEL_COLORS[frontier_model]
             a_pt = sb_idx[(frontier_model, "A")]
@@ -1004,14 +1535,13 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         ax.set_title(title, pad=10)
         ax.set_xlabel("API Cost per 20-Task Run (USD, log scale)")
         ax.set_ylabel(ylabel)
-        ax.set_xlim(0.046, 15.0)
+        ax.set_xlim(0.042, 16.5)
         ax.set_ylim(*ylim)
         ax.xaxis.set_major_locator(FixedLocator(xticks))
         ax.xaxis.set_major_formatter(FixedFormatter(xticklabels))
         ax.xaxis.set_minor_formatter(NullFormatter())
         ax.tick_params(axis="x", which="minor", length=0)
 
-    # --- Panel (a) clean non-overlapping labels ---
     glm_d = sb_idx[("GLM-5.3-Flash", "D")]
     glm_a = sb_idx[("GLM-5.3-Flash", "A")]
     glm_b = sb_idx[("GLM-5.3-Flash", "B")]
@@ -1025,20 +1555,21 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
     neon_a = sb_idx[("Gemini 4 Neon", "A")]
     neon_b = sb_idx[("Gemini 4 Neon", "B")]
 
-    # Open MoE key points in Panel (a)
+    # --- Panel (a) labels ---
     ax_a.annotate(
-        f"GLM D\n(${glm_d['est_cost_usd']:.2f}, {glm_d['gm_no14']:.2f}×)",
+        f"GLM +RL\n(${glm_d['est_cost_usd']:.2f}, {glm_d['gm_no14']:.2f}×)",
         xy=(glm_d["est_cost_usd"], glm_d["gm_no14"]),
-        xytext=(-6, 13),
+        xytext=(-20, 26),
         textcoords="offset points",
-        ha="center",
+        ha="left",
         va="bottom",
         fontsize=8.2,
         fontweight="bold",
         color=C_GLM,
+        arrowprops=dict(arrowstyle="-", color=C_GLM, lw=0.75, alpha=0.55, shrinkA=2, shrinkB=5),
     )
     ax_a.annotate(
-        f"Inkling D\n(${ink_d['est_cost_usd']:.2f}, {ink_d['gm_no14']:.2f}×)",
+        f"Inkling +RL\n(${ink_d['est_cost_usd']:.2f}, {ink_d['gm_no14']:.2f}×)",
         xy=(ink_d["est_cost_usd"], ink_d["gm_no14"]),
         xytext=(0, 20),
         textcoords="offset points",
@@ -1048,21 +1579,20 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
         color=C_INK,
     )
-    ax_a.annotate("A", xy=(glm_a["est_cost_usd"], glm_a["gm_no14"]), xytext=(-8, -2), textcoords="offset points", ha="right", va="center", fontsize=8.0, color=C_GLM)
-    ax_a.annotate("B", xy=(glm_b["est_cost_usd"], glm_b["gm_no14"]), xytext=(7, 3), textcoords="offset points", ha="left", va="bottom", fontsize=8.0, color=C_GLM)
-    ax_a.annotate("C", xy=(glm_c["est_cost_usd"], glm_c["gm_no14"]), xytext=(-8, -3), textcoords="offset points", ha="right", va="center", fontsize=8.0, color=C_GLM)
-    ax_a.annotate("A", xy=(ink_a["est_cost_usd"], ink_a["gm_no14"]), xytext=(0, -10), textcoords="offset points", ha="center", va="top", fontsize=8.0, color=C_INK)
-    ax_a.annotate("B", xy=(ink_b["est_cost_usd"], ink_b["gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=8.0, color=C_INK)
-    ax_a.annotate("C", xy=(ink_c["est_cost_usd"], ink_c["gm_no14"]), xytext=(7, -1), textcoords="offset points", ha="left", va="center", fontsize=8.0, color=C_INK)
+    ax_a.annotate("Base", xy=(glm_a["est_cost_usd"], glm_a["gm_no14"]), xytext=(-8, -2), textcoords="offset points", ha="right", va="center", fontsize=7.6, color=C_GLM)
+    ax_a.annotate("+Prompt", xy=(glm_b["est_cost_usd"], glm_b["gm_no14"]), xytext=(7, 3), textcoords="offset points", ha="left", va="bottom", fontsize=7.5, color=C_GLM)
+    ax_a.annotate("+SFT", xy=(glm_c["est_cost_usd"], glm_c["gm_no14"]), xytext=(-8, -2), textcoords="offset points", ha="right", va="center", fontsize=7.5, color=C_GLM)
+    ax_a.annotate("Base", xy=(ink_a["est_cost_usd"], ink_a["gm_no14"]), xytext=(0, -10), textcoords="offset points", ha="center", va="top", fontsize=7.6, color=C_INK)
+    ax_a.annotate("+Prompt", xy=(ink_b["est_cost_usd"], ink_b["gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=7.5, color=C_INK)
+    ax_a.annotate("+SFT", xy=(ink_c["est_cost_usd"], ink_c["gm_no14"]), xytext=(7, -1), textcoords="offset points", ha="left", va="center", fontsize=7.5, color=C_INK)
 
-    # Frontier key points in Panel (a)
     opus_a_lift_all = (opus_b["gm_no14"] / opus_a["gm_no14"] - 1.0) * 100.0
     neon_a_lift_all = (neon_b["gm_no14"] / neon_a["gm_no14"] - 1.0) * 100.0
 
     ax_a.annotate(
-        f"Opus A\n(${opus_a['est_cost_usd']:.2f}, {opus_a['gm_no14']:.2f}×)",
+        f"Opus Base\n(${opus_a['est_cost_usd']:.2f}, {opus_a['gm_no14']:.2f}×)",
         xy=(opus_a["est_cost_usd"], opus_a["gm_no14"]),
-        xytext=(0, -13),
+        xytext=(-12, -12),
         textcoords="offset points",
         ha="center",
         va="top",
@@ -1071,7 +1601,7 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_a.annotate(
-        f"Opus B (+{opus_a_lift_all:.1f}%)\n(${opus_b['est_cost_usd']:.2f}, {opus_b['gm_no14']:.2f}×)",
+        f"Opus +Prompt (+{opus_a_lift_all:.1f}%)\n(${opus_b['est_cost_usd']:.2f}, {opus_b['gm_no14']:.2f}×)",
         xy=(opus_b["est_cost_usd"], opus_b["gm_no14"]),
         xytext=(-8, 9),
         textcoords="offset points",
@@ -1082,9 +1612,9 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_a.annotate(
-        f"Neon A\n(${neon_a['est_cost_usd']:.2f}, {neon_a['gm_no14']:.2f}×)",
+        f"Neon Base\n(${neon_a['est_cost_usd']:.2f}, {neon_a['gm_no14']:.2f}×)",
         xy=(neon_a["est_cost_usd"], neon_a["gm_no14"]),
-        xytext=(-4, -12),
+        xytext=(6, -12),
         textcoords="offset points",
         ha="center",
         va="top",
@@ -1093,7 +1623,7 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_a.annotate(
-        f"Neon B (+{neon_a_lift_all:.1f}%)\n(${neon_b['est_cost_usd']:.2f}, {neon_b['gm_no14']:.2f}×)",
+        f"Neon +Prompt (+{neon_a_lift_all:.1f}%)\n(${neon_b['est_cost_usd']:.2f}, {neon_b['gm_no14']:.2f}×)",
         xy=(neon_b["est_cost_usd"], neon_b["gm_no14"]),
         xytext=(-10, 4),
         textcoords="offset points",
@@ -1112,41 +1642,40 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         ha="left",
         va="top",
         fontsize=8.2,
-        color="#444444",
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F7F7F7", edgecolor="#DDDDDD", lw=0.7),
+        color="#4B5563",
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.7),
     )
 
-    # --- Panel (b) clean non-overlapping labels + 82x cost parity callout ---
+    # --- Panel (b) labels + 82x parity callout ---
     opus_l2_lift = (opus_b["l2_gm_no14"] / opus_a["l2_gm_no14"] - 1.0) * 100.0
     neon_l2_lift = (neon_b["l2_gm_no14"] / neon_a["l2_gm_no14"] - 1.0) * 100.0
     cost_ratio_neon = neon_a["est_cost_usd"] / glm_d["est_cost_usd"]
     cost_ratio_opus = opus_a["est_cost_usd"] / glm_d["est_cost_usd"]
 
-    # Subtle horizontal comparison line from GLM D to Neon A showing L2 parity at 82x lower cost
     ax_b.plot(
         [glm_d["est_cost_usd"], neon_a["est_cost_usd"]],
         [glm_d["l2_gm_no14"], neon_a["l2_gm_no14"]],
-        color="#444444",
+        color="#4B5563",
         linestyle=":",
         linewidth=1.15,
-        alpha=0.60,
+        alpha=0.62,
         zorder=2,
     )
     ax_b.annotate(
-        f"{cost_ratio_neon:.0f}× lower cost than cold Neon A\n({cost_ratio_opus:.0f}× lower than cold Opus A)",
-        xy=(1.40, 2.71),
-        xytext=(1.40, 1.72),
+        f"{cost_ratio_neon:.0f}× lower cost than cold Neon\n({cost_ratio_opus:.0f}× lower than cold Opus)",
+        xy=(1.35, 2.71),
+        xytext=(1.35, 1.70),
         ha="center",
         va="center",
         fontsize=7.9,
-        color="#333333",
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F8F9FA", edgecolor="#CCCCCC", lw=0.75),
-        arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18", color="#666666", lw=0.9, shrinkA=2, shrinkB=2),
+        color=C_INK_TEXT,
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.75),
+        arrowprops=dict(arrowstyle="-|>,head_length=0.35,head_width=0.18", color="#6B7280", lw=0.9, shrinkA=2, shrinkB=2),
         zorder=5,
     )
 
     ax_b.annotate(
-        f"GLM D\n(${glm_d['est_cost_usd']:.2f}, {glm_d['l2_gm_no14']:.2f}×)",
+        f"GLM +RL\n(${glm_d['est_cost_usd']:.2f}, {glm_d['l2_gm_no14']:.2f}×)",
         xy=(glm_d["est_cost_usd"], glm_d["l2_gm_no14"]),
         xytext=(2, 12),
         textcoords="offset points",
@@ -1157,9 +1686,9 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         color=C_GLM,
     )
     ax_b.annotate(
-        f"Inkling D\n(${ink_d['est_cost_usd']:.2f}, {ink_d['l2_gm_no14']:.2f}×)",
+        f"Inkling +RL\n(${ink_d['est_cost_usd']:.2f}, {ink_d['l2_gm_no14']:.2f}×)",
         xy=(ink_d["est_cost_usd"], ink_d["l2_gm_no14"]),
-        xytext=(8, -10),
+        xytext=(9, -9),
         textcoords="offset points",
         ha="left",
         va="top",
@@ -1167,17 +1696,17 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
         color=C_INK,
     )
-    ax_b.annotate("A", xy=(glm_a["est_cost_usd"], glm_a["l2_gm_no14"]), xytext=(-8, 0), textcoords="offset points", ha="right", va="center", fontsize=8.0, color=C_GLM)
-    ax_b.annotate("B", xy=(glm_b["est_cost_usd"], glm_b["l2_gm_no14"]), xytext=(7, 2), textcoords="offset points", ha="left", va="bottom", fontsize=8.0, color=C_GLM)
-    ax_b.annotate("C", xy=(glm_c["est_cost_usd"], glm_c["l2_gm_no14"]), xytext=(-8, 0), textcoords="offset points", ha="right", va="center", fontsize=8.0, color=C_GLM)
-    ax_b.annotate("A", xy=(ink_a["est_cost_usd"], ink_a["l2_gm_no14"]), xytext=(-6, -9), textcoords="offset points", ha="center", va="top", fontsize=8.0, color=C_INK)
-    ax_b.annotate("B", xy=(ink_b["est_cost_usd"], ink_b["l2_gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=8.0, color=C_INK)
-    ax_b.annotate("C", xy=(ink_c["est_cost_usd"], ink_c["l2_gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=8.0, color=C_INK)
+    ax_b.annotate("Base", xy=(glm_a["est_cost_usd"], glm_a["l2_gm_no14"]), xytext=(-8, 0), textcoords="offset points", ha="right", va="center", fontsize=7.6, color=C_GLM)
+    ax_b.annotate("+Prompt", xy=(glm_b["est_cost_usd"], glm_b["l2_gm_no14"]), xytext=(7, 3), textcoords="offset points", ha="left", va="bottom", fontsize=7.5, color=C_GLM)
+    ax_b.annotate("+SFT", xy=(glm_c["est_cost_usd"], glm_c["l2_gm_no14"]), xytext=(-8, 0), textcoords="offset points", ha="right", va="center", fontsize=7.5, color=C_GLM)
+    ax_b.annotate("Base", xy=(ink_a["est_cost_usd"], ink_a["l2_gm_no14"]), xytext=(-4, -10), textcoords="offset points", ha="center", va="top", fontsize=7.6, color=C_INK)
+    ax_b.annotate("+Prompt", xy=(ink_b["est_cost_usd"], ink_b["l2_gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=7.5, color=C_INK)
+    ax_b.annotate("+SFT", xy=(ink_c["est_cost_usd"], ink_c["l2_gm_no14"]), xytext=(7, -2), textcoords="offset points", ha="left", va="center", fontsize=7.5, color=C_INK)
 
     ax_b.annotate(
-        f"Opus A\n(${opus_a['est_cost_usd']:.2f}, {opus_a['l2_gm_no14']:.2f}×)",
+        f"Opus Base\n(${opus_a['est_cost_usd']:.2f}, {opus_a['l2_gm_no14']:.2f}×)",
         xy=(opus_a["est_cost_usd"], opus_a["l2_gm_no14"]),
-        xytext=(-9, 10),
+        xytext=(-10, 10),
         textcoords="offset points",
         ha="right",
         va="bottom",
@@ -1186,7 +1715,7 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_b.annotate(
-        f"Opus B (+{opus_l2_lift:.1f}%)\n(${opus_b['est_cost_usd']:.2f}, {opus_b['l2_gm_no14']:.2f}×)",
+        f"Opus +Prompt (+{opus_l2_lift:.1f}%)\n(${opus_b['est_cost_usd']:.2f}, {opus_b['l2_gm_no14']:.2f}×)",
         xy=(opus_b["est_cost_usd"], opus_b["l2_gm_no14"]),
         xytext=(-10, 4),
         textcoords="offset points",
@@ -1197,7 +1726,7 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_b.annotate(
-        f"Neon A\n(${neon_a['est_cost_usd']:.2f}, {neon_a['l2_gm_no14']:.2f}×)",
+        f"Neon Base\n(${neon_a['est_cost_usd']:.2f}, {neon_a['l2_gm_no14']:.2f}×)",
         xy=(neon_a["est_cost_usd"], neon_a["l2_gm_no14"]),
         xytext=(-4, -12),
         textcoords="offset points",
@@ -1208,7 +1737,7 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         fontweight="bold",
     )
     ax_b.annotate(
-        f"Neon B (+{neon_l2_lift:.1f}%)\n(${neon_b['est_cost_usd']:.2f}, {neon_b['l2_gm_no14']:.2f}×)",
+        f"Neon +Prompt (+{neon_l2_lift:.1f}%)\n(${neon_b['est_cost_usd']:.2f}, {neon_b['l2_gm_no14']:.2f}×)",
         xy=(neon_b["est_cost_usd"], neon_b["l2_gm_no14"]),
         xytext=(-11, 2),
         textcoords="offset points",
@@ -1227,11 +1756,11 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         ha="left",
         va="top",
         fontsize=8.2,
-        color="#444444",
-        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F7F7F7", edgecolor="#DDDDDD", lw=0.7),
+        color="#4B5563",
+        bbox=dict(boxstyle="round,pad=0.28", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.7),
     )
 
-    # Unified figure-level legend below both panels (escape $ to avoid matplotlib mathtext)
+    # Unified figure-level legend
     model_handles = [
         Line2D([0], [0], color=C_GLM, lw=2.4, label=r"GLM-5.3-Flash (\$0.15/\$0.50)"),
         Line2D([0], [0], color=C_INK, lw=2.4, label=r"Inkling-2-Small (\$0.30/\$1.00)"),
@@ -1239,36 +1768,54 @@ def make_fig4_frontier_cost_pareto(sb: dict[str, Any], sb_idx: dict[tuple[str, s
         Line2D([0], [0], color=C_NEON, lw=2.4, label=r"Gemini 4 Neon (\$3/\$15)"),
     ]
     arm_handles = [
-        Line2D([0], [0], marker="o", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.5, label="A: Base"),
-        Line2D([0], [0], marker="s", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.2, label="B: Prompt + lxe RAG"),
-        Line2D([0], [0], marker="^", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=8.0, label="C: Baked SFT"),
-        Line2D([0], [0], marker="D", color="none", markerfacecolor="#444444", markeredgecolor="white", markersize=7.2, label="D: CISPO RL"),
-        Line2D([0], [0], color="#666666", lw=1.35, ls="--", label="Empirical Pareto frontier"),
+        Line2D([0], [0], marker="o", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.5, label=ARM_PLAIN["A"]),
+        Line2D([0], [0], marker="s", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.2, label=ARM_PLAIN["B"]),
+        Line2D([0], [0], marker="^", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=8.0, label=ARM_PLAIN["C"]),
+        Line2D([0], [0], marker="D", color="none", markerfacecolor="#4B5563", markeredgecolor="white", markersize=7.2, label=ARM_PLAIN["D"]),
+        Line2D([0], [0], color="#6B7280", lw=1.35, ls="--", label="Empirical Pareto frontier"),
     ]
     fig.legend(
         handles=model_handles + arm_handles,
         loc="lower center",
-        bbox_to_anchor=(0.5, -0.095),
+        bbox_to_anchor=(0.5, -0.025),
         ncol=5,
         columnspacing=1.2,
         handletextpad=0.5,
-        fontsize=8.5,
+        fontsize=8.6,
+    )
+    fig.text(
+        0.5,
+        -0.075,
+        OUTLIER_FOOTNOTE,
+        ha="center",
+        va="top",
+        fontsize=8.4,
+        color="#6B7280",
     )
 
-    fig.tight_layout(w_pad=2.0, rect=(0, 0.06, 1, 1))
+    fig.tight_layout(w_pad=2.0, rect=(0, 0.08, 1, 1))
     save_fig(fig, "fig4_frontier_cost_pareto")
 
 
 def main() -> None:
-    apply_pub_style()
-    sb = build_12arm_scoreboard()
-    sb_idx = index_scoreboard(sb)
-    print(f"wrote {SCOREBOARD_12_PATH.relative_to(REPO_ROOT)} ({SCOREBOARD_12_PATH.stat().st_size:,} bytes)")
+    parser = argparse.ArgumentParser(description="Generate infer-climb plots from scoreboard JSON.")
+    parser.add_argument(
+        "--rebuild-scoreboard",
+        action="store_true",
+        help="Recompute results/scoreboard_4models_12arms_v1.json from raw run logs first.",
+    )
+    args = parser.parse_args()
 
+    apply_pub_style()
+    sb = load_scoreboard(rebuild=args.rebuild_scoreboard)
+    sb_idx = index_scoreboard(sb)
+
+    make_hero_x_card(sb_idx)
     make_fig1_pareto(sb_idx)
     make_fig2_per_task_l2(sb_idx)
     make_fig3_rl_and_traps(sb_idx)
     make_fig4_frontier_cost_pareto(sb, sb_idx)
+
     for p in sorted(OUT_DIR.glob("*")):
         print(f"wrote {p.relative_to(REPO_ROOT)} ({p.stat().st_size:,} bytes)")
 
