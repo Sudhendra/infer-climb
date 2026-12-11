@@ -75,6 +75,7 @@ from infer_climb.train.sampler_client import (
     _strip_trailing_stops,
     split_reasoning_and_content,
 )
+from infer_climb.verifier import lint_patch
 
 DEFAULT_RL_DATA_PATH = REPO_ROOT / "benchmarks" / "kernelbench_rl_train.jsonl"
 DEFAULT_HOLDOUT_PATH = REPO_ROOT / "benchmarks" / "kernelbench_paper_holdout_30.jsonl"
@@ -89,9 +90,13 @@ REWARD_SLOWER: float = -0.15
 REWARD_NOISE_BAND: float = 0.00
 REWARD_KEEP_BASE: float = 0.40
 REWARD_KEEP_LOG2_COEFF: float = 1.50
-REWARD_KEEP_LOG2_CAP: float = 2.00
+REWARD_KEEP_LOG2_CAP: float = 6.00
 REWARD_TURN2_RECOVERY_BONUS: float = 0.35
 REWARD_TURN2_STACK_LOG2_COEFF: float = 0.50
+
+DEFAULT_GAMMA: float = 0.4
+DEFAULT_ADV_STD_FLOOR: float = 0.25
+DEFAULT_ADV_CLIP: float = 3.0
 
 RECOVERY_ELIGIBLE_PREV_CATEGORIES: frozenset[str] = frozenset(
     {"crash", "exactness_fail", "lint_fail", "memory_fail"}
@@ -169,7 +174,10 @@ def is_candidate_harness_crash(exc: Exception) -> bool:
     return "timing harness failed" in msg or "timing harness timed out" in msg
 
 
-def compute_hierarchical_turn_reward(inp: TurnOutcomeInput) -> tuple[float | None, str]:
+def compute_hierarchical_turn_reward(
+    inp: TurnOutcomeInput,
+    log2_cap: float = REWARD_KEEP_LOG2_CAP,
+) -> tuple[float | None, str]:
     """Compute exact hierarchical hardware reward and category for a single turn.
 
     Returns ``(reward, category)`` where ``reward is None`` signals an infrastructure
@@ -194,7 +202,7 @@ def compute_hierarchical_turn_reward(inp: TurnOutcomeInput) -> tuple[float | Non
         gain = max(0.0, float(inp.median_gain or 0.0))
         speedup = 1.0 + gain
         log2_sp = math.log2(max(1.0, speedup))
-        reward = REWARD_KEEP_BASE + min(REWARD_KEEP_LOG2_CAP, REWARD_KEEP_LOG2_COEFF * log2_sp)
+        reward = REWARD_KEEP_BASE + min(log2_cap, REWARD_KEEP_LOG2_COEFF * log2_sp)
         if inp.turn >= 2:
             if inp.prev_category in RECOVERY_ELIGIBLE_PREV_CATEGORIES:
                 reward += REWARD_TURN2_RECOVERY_BONUS
@@ -291,6 +299,189 @@ def compute_group_advantages(
         "std": std_r,
         "skipped_reason": None,
     }
+
+
+def compute_turn_returns(
+    turns: Sequence[TurnRollout | float],
+    gamma: float = DEFAULT_GAMMA,
+) -> list[float]:
+    """Compute gated discounted return-to-go per turn (RL v2 credit assignment).
+
+    Iterates backwards from ``T - 1`` to ``0``:
+      - If ``r_t < 0``: ``G_t = r_t`` (a crashing/failed/slower turn is NEVER boosted
+        by a later recovery turn).
+      - If ``r_t >= 0``: ``G_t = r_t + gamma * max(0.0, G_{t+1})`` (a winning/neutral
+        turn receives discounted credit for positive future stacking, without being
+        unfairly penalized by a later crash).
+    """
+    n = len(turns)
+    if n == 0:
+        return []
+    returns = [0.0] * n
+    next_g = 0.0
+    for idx in range(n - 1, -1, -1):
+        item = turns[idx]
+        raw_r = item.reward if isinstance(item, TurnRollout) else item
+        if raw_r is None or not math.isfinite(float(raw_r)):
+            returns[idx] = 0.0
+            next_g = 0.0
+            continue
+        r_t = float(raw_r)
+        if r_t < 0.0:
+            g_t = r_t
+        else:
+            g_t = r_t + gamma * max(0.0, next_g)
+        returns[idx] = float(g_t)
+        next_g = g_t
+    return returns
+
+
+def compute_turn_group_advantages(
+    trajectories: Sequence[TrajectoryRollout],
+    *,
+    gamma: float = DEFAULT_GAMMA,
+    std_floor: float = DEFAULT_ADV_STD_FLOOR,
+    adv_clip: float = DEFAULT_ADV_CLIP,
+    std_eps: float = 1e-6,
+) -> tuple[dict[tuple[int, int], float], dict[str, Any]]:
+    """Compute per-turn group-relative advantages with Dr.GRPO variance floor & clipping.
+
+    For each turn index ``t`` (0-based across ``traj.turns``), computes group mean
+    ``mean_t`` and std ``std_t`` across all valid trajectories that reached turn ``t``
+    using discounted per-turn returns :func:`compute_turn_returns`. Skips turn-group
+    ``t`` when fewer than 2 valid trajectories exist or ``std_t < std_eps``.
+
+    Returns ``(adv_by_traj_turn, stats)`` where ``adv_by_traj_turn`` maps
+    ``(traj_idx, turn_idx) -> clipped_advantage``.
+    """
+    valid_returns: dict[int, list[float]] = {}
+    max_turns = 0
+    for idx, traj in enumerate(trajectories):
+        if not traj.valid or not traj.turns:
+            continue
+        if any(tr.reward is None or not math.isfinite(float(tr.reward)) for tr in traj.turns):
+            continue
+        rets = compute_turn_returns(traj.turns, gamma=gamma)
+        valid_returns[idx] = rets
+        max_turns = max(max_turns, len(rets))
+
+    n_valid = len(valid_returns)
+    if n_valid < 2:
+        return {}, {
+            "n_valid": n_valid,
+            "turns": {},
+            "valid_turn_groups": 0,
+            "skipped_zero_var_turns": 0,
+            "skipped_reason": "too_few_valid",
+        }
+
+    adv_by_traj_turn: dict[tuple[int, int], float] = {}
+    turn_stats: dict[int, dict[str, Any]] = {}
+    valid_turn_groups = 0
+    skipped_zero_var_turns = 0
+
+    for t in range(max_turns):
+        pairs = [(idx, rets[t]) for idx, rets in valid_returns.items() if t < len(rets)]
+        if len(pairs) < 2:
+            turn_stats[t] = {
+                "n_valid": len(pairs),
+                "mean": pairs[0][1] if len(pairs) == 1 else None,
+                "std": 0.0,
+                "denom": std_floor,
+                "skipped_reason": "too_few_valid",
+            }
+            continue
+
+        vals = [g for _, g in pairs]
+        mean_t = sum(vals) / len(vals)
+        var_t = sum((g - mean_t) ** 2 for g in vals) / len(vals)
+        std_t = math.sqrt(var_t)
+        if std_t < std_eps:
+            skipped_zero_var_turns += 1
+            turn_stats[t] = {
+                "n_valid": len(pairs),
+                "mean": mean_t,
+                "std": std_t,
+                "denom": max(std_t, std_floor),
+                "skipped_reason": "zero_variance",
+            }
+            continue
+
+        denom = max(std_t, std_floor)
+        for idx, g_val in pairs:
+            raw_adv = (g_val - mean_t) / denom
+            clipped = max(-adv_clip, min(adv_clip, raw_adv))
+            adv_by_traj_turn[(idx, t)] = float(clipped)
+        valid_turn_groups += 1
+        turn_stats[t] = {
+            "n_valid": len(pairs),
+            "mean": mean_t,
+            "std": std_t,
+            "denom": denom,
+            "skipped_reason": None,
+        }
+
+    skipped_reason: str | None = None
+    if not adv_by_traj_turn:
+        skipped_reason = "zero_variance" if skipped_zero_var_turns > 0 else "too_few_valid"
+
+    return adv_by_traj_turn, {
+        "n_valid": n_valid,
+        "turns": turn_stats,
+        "valid_turn_groups": valid_turn_groups,
+        "skipped_zero_var_turns": skipped_zero_var_turns,
+        "skipped_reason": skipped_reason,
+    }
+
+
+def sample_stratified_task_batch(
+    tasks: Sequence[TaskSpec],
+    batch_size: int,
+    rng: random.Random,
+    level_pools: dict[str, list[TaskSpec]],
+) -> list[TaskSpec]:
+    """Sample a level-balanced task batch (50/50 L1 vs L2/L3) without replacement per epoch.
+
+    Refills each stratum pool cleanly when exhausted and avoids duplicate task IDs
+    within the same step whenever the stratum has enough distinct tasks.
+    """
+    if batch_size <= 0 or not tasks:
+        return []
+
+    l1_tasks = [t for t in tasks if t.metadata.get("level") == 1]
+    l23_tasks = [t for t in tasks if t.metadata.get("level") != 1]
+
+    def _draw(key: str, source: list[TaskSpec], count: int, exclude_ids: set[str]) -> list[TaskSpec]:
+        if count <= 0 or not source:
+            return []
+        pool = level_pools.setdefault(key, [])
+        drawn: list[TaskSpec] = []
+        for _ in range(count):
+            if not pool:
+                pool.extend(source)
+                rng.shuffle(pool)
+            if pool[-1].task_id in exclude_ids and len(pool) > 1:
+                for swap_idx in range(len(pool) - 2, -1, -1):
+                    if pool[swap_idx].task_id not in exclude_ids:
+                        pool[-1], pool[swap_idx] = pool[swap_idx], pool[-1]
+                        break
+            picked = pool.pop()
+            drawn.append(picked)
+            exclude_ids.add(picked.task_id)
+        return drawn
+
+    chosen_ids: set[str] = set()
+    if l1_tasks and l23_tasks:
+        n_l1 = batch_size // 2
+        n_l23 = batch_size - n_l1
+        batch = _draw("l1", l1_tasks, n_l1, chosen_ids) + _draw("l2_l3", l23_tasks, n_l23, chosen_ids)
+    elif l1_tasks:
+        batch = _draw("l1", l1_tasks, batch_size, chosen_ids)
+    else:
+        batch = _draw("l2_l3", l23_tasks, batch_size, chosen_ids)
+
+    rng.shuffle(batch)
+    return batch
 
 
 def build_rl_datum(
@@ -442,6 +633,7 @@ def run_multi_turn_rollout(
     reasoning_effort: str,
     sample_timeout_s: float,
     base_seed: int,
+    reward_cap: float = REWARD_KEEP_LOG2_CAP,
 ) -> TrajectoryRollout:
     """Execute one independent multi-turn rollout for ``task``."""
     system = build_system_prompt(arm, include_lxe_tool=False)
@@ -610,7 +802,8 @@ def run_multi_turn_rollout(
                 median_gain=median_gain,
                 aa_band=aa_band,
                 prev_category=prev_category,
-            )
+            ),
+            log2_cap=reward_cap,
         )
 
         if turn_reward is None:
@@ -699,6 +892,414 @@ def run_multi_turn_rollout(
     )
 
 
+@dataclass
+class _WaveTrajState:
+    """Mutable per-trajectory state carried across synchronized wave turns."""
+
+    task_idx: int
+    task: TaskSpec
+    group_idx: int
+    rollout_seed: int
+    best_code: str
+    cum_speedup: float = 1.0
+    history: list[dict[str, Any]] = field(default_factory=list)
+    dead_list: list[str] = field(default_factory=list)
+    turn_rollouts: list[TurnRollout] = field(default_factory=list)
+    prev_category: str | None = None
+    valid: bool = True
+    infra_error_reason: str | None = None
+
+
+def _run_local_lint(adapter: Any, task: TaskSpec, best_code: str, candidate_code: str) -> Any:
+    """Run static anti-hack capture lint locally on CPU without touching the GPU executor."""
+    if hasattr(adapter, "lint_only"):
+        return adapter.lint_only(task.model_copy(update={"baseline_code": best_code}), candidate_code)
+    return lint_patch(candidate_code, best_code, mode="kernel")
+
+
+def run_wave_rollouts(
+    *,
+    tasks: Sequence[TaskSpec],
+    group_size: int,
+    sampling_client: Any,
+    adapter: Any,
+    tok: Any,
+    tmpl: Any,
+    stop_strings: list[str],
+    starts_in_think: bool,
+    template_kwargs: dict[str, Any],
+    family: str,
+    arm: Arm,
+    turns: int,
+    aa_band: float,
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    reasoning_effort: str,
+    sample_timeout_s: float,
+    base_seed: int,
+    sample_workers: int = 12,
+    modal_workers: int = 8,
+    reward_cap: float = REWARD_KEEP_LOG2_CAP,
+    sample_fn: Any = None,
+) -> dict[str, list[TrajectoryRollout]]:
+    """Execute synchronized wave-batched multi-turn rollouts across all tasks in a step.
+
+    For each turn ``1..turns``:
+      - Wave 1 (Fireworks sampling): sample ALL active trajectories in parallel
+        (``sample_workers``) with zero Modal GPU containers running.
+      - Wave 2 (Local CPU parse + AST lint): decode, parse ``<code/patch>``, apply
+        patch, and run static anti-hack capture lint locally; drop truncated,
+        parse-error, and lint-failing candidates before touching Modal.
+      - Wave 3 (Modal GPU burst): submit ONLY lint-passing candidates to
+        ``adapter.evaluate(...)`` in parallel (``modal_workers``) so all GPU evals
+        run back-to-back and Modal containers spin down cleanly during the next
+        turn's sampling wave.
+      - Wave 4 (State update): compute hierarchical rewards, update incumbent code,
+        cumulative speedup, dead list, history, and ``prev_category``.
+    """
+    system = build_system_prompt(arm, include_lxe_tool=False)
+    require_bound = arm_requires_bound(arm)
+    show_dead_list = arm_shows_dead_list(arm)
+    sampler = _sample_one_turn if sample_fn is None else sample_fn
+
+    kw = dict(template_kwargs)
+    kw["reasoning_effort"] = normalize_reasoning_effort(family, reasoning_effort)
+
+    states: list[_WaveTrajState] = []
+    for t_idx, task in enumerate(tasks):
+        for g_idx in range(group_size):
+            states.append(
+                _WaveTrajState(
+                    task_idx=t_idx,
+                    task=task,
+                    group_idx=g_idx,
+                    rollout_seed=base_seed + t_idx * 100 + g_idx,
+                    best_code=task.baseline_code,
+                )
+            )
+
+    for turn in range(1, turns + 1):
+        active_indices = [i for i, st in enumerate(states) if st.valid]
+        if not active_indices:
+            break
+
+        # ---- Wave 1: Build prompts & sample ALL active trajectories on Fireworks ----
+        prompt_ids_by_idx: dict[int, list[int]] = {}
+        turn_t0_by_idx: dict[int, float] = {}
+        for i in active_indices:
+            st = states[i]
+            turn_t0_by_idx[i] = time.monotonic()
+            state_str = format_turn_state(
+                st.task,
+                turn,
+                st.best_code,
+                st.history,
+                st.dead_list,
+                kb_hits=None,
+                show_dead_list=show_dead_list,
+            )
+            prompt_str = tmpl.render(
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": state_str}],
+                add_generation_prompt=True,
+                **kw,
+            )
+            prompt_ids_by_idx[i] = [int(tid) for tid in tok.encode(prompt_str, add_special_tokens=False).ids]
+
+        sampled_by_idx: dict[int, tuple[list[int], list[float], str]] = {}
+        sample_err_by_idx: dict[int, str] = {}
+        with ThreadPoolExecutor(max_workers=max(1, sample_workers)) as sample_pool:
+            fut_to_idx = {
+                sample_pool.submit(
+                    sampler,
+                    sampling_client,
+                    prompt_ids_by_idx[i],
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    stop_strings=stop_strings,
+                    seed=states[i].rollout_seed + turn * 1009,
+                    timeout_s=sample_timeout_s,
+                ): i
+                for i in active_indices
+            }
+            for fut in as_completed(fut_to_idx):
+                i = fut_to_idx[fut]
+                try:
+                    sampled_by_idx[i] = fut.result()
+                except Exception as exc:
+                    sample_err_by_idx[i] = redact_secrets(str(exc))[:400]
+
+        # Record sampler infra errors immediately
+        for i, err_msg in sample_err_by_idx.items():
+            st = states[i]
+            st.turn_rollouts.append(
+                TurnRollout(
+                    turn=turn,
+                    prompt_ids=prompt_ids_by_idx[i],
+                    comp_ids=[],
+                    comp_logprobs=[],
+                    reward=None,
+                    category="infra_error",
+                    outcome="error",
+                    reason=err_msg,
+                    cum_speedup=st.cum_speedup,
+                    wall_s=time.monotonic() - turn_t0_by_idx[i],
+                )
+            )
+            st.valid = False
+            st.infra_error_reason = err_msg
+
+        # ---- Wave 2: Local CPU decode, parse, patch-apply, and AST capture-lint ----
+        parsed_by_idx: dict[int, dict[str, Any]] = {}
+        gpu_eval_indices: list[int] = []
+        for i in active_indices:
+            if i not in sampled_by_idx:
+                continue
+            st = states[i]
+            comp_ids, comp_logprobs, finish_reason = sampled_by_idx[i]
+            decoded = tok.decode(comp_ids, skip_special_tokens=False)
+            cleaned = _strip_trailing_stops(decoded, stop_strings)
+            _reasoning, content = split_reasoning_and_content(cleaned, starts_in_think=starts_in_think)
+
+            rec: dict[str, Any] = {
+                "comp_ids": comp_ids,
+                "comp_logprobs": comp_logprobs,
+                "finish_reason": finish_reason,
+                "infra_error": False,
+                "parse_error": False,
+                "lint_passed": True,
+                "memory_passed": True,
+                "harness_crashed": False,
+                "exactness_passed": True,
+                "kept": False,
+                "median_gain": None,
+                "hypothesis": "",
+                "outcome": "invalid",
+                "reason": "",
+                "candidate": None,
+            }
+
+            if finish_reason == "length":
+                rec["outcome"] = "invalid"
+                rec["reason"] = (
+                    "reply truncated at max_tokens; keep reasoning concise and emit complete <code>"
+                )
+            else:
+                proposal = parse_llm_response(content, require_bound=require_bound)
+                rec["hypothesis"] = proposal.hypothesis
+                if proposal.errors or not proposal.has_candidate:
+                    rec["parse_error"] = True
+                    rec["outcome"] = "invalid"
+                    rec["reason"] = "; ".join(proposal.errors) or "no candidate submitted"
+                else:
+                    try:
+                        if proposal.patch is not None:
+                            rec["candidate"] = apply_patch(st.best_code, proposal.patch)
+                        else:
+                            rec["candidate"] = proposal.code
+                    except PatchApplyError as exc:
+                        rec["parse_error"] = True
+                        rec["outcome"] = "invalid"
+                        rec["reason"] = f"patch did not apply: {exc}"
+
+                if not rec["parse_error"] and rec["candidate"] is not None:
+                    lint = _run_local_lint(adapter, st.task, st.best_code, rec["candidate"])
+                    if not lint.passed:
+                        rec["lint_passed"] = False
+                        rules = ", ".join(sorted({f.rule for f in lint.findings if f.severity == "fail"}))
+                        rec["outcome"] = "invalid"
+                        rec["reason"] = f"capture lint failed: {rules}"
+                    else:
+                        gpu_eval_indices.append(i)
+
+            parsed_by_idx[i] = rec
+
+        # ---- Wave 3: Modal GPU burst (ONLY lint-passing candidates) ----
+        if gpu_eval_indices:
+            with ThreadPoolExecutor(max_workers=max(1, modal_workers)) as modal_pool:
+                eval_fut_to_idx = {
+                    modal_pool.submit(
+                        adapter.evaluate,
+                        states[i].task.model_copy(update={"baseline_code": states[i].best_code}),
+                        parsed_by_idx[i]["candidate"],
+                        aa_band,
+                    ): i
+                    for i in gpu_eval_indices
+                }
+                for fut in as_completed(eval_fut_to_idx):
+                    i = eval_fut_to_idx[fut]
+                    rec = parsed_by_idx[i]
+                    try:
+                        verdict = fut.result()
+                    except Exception as exc:
+                        err_text = redact_secrets(str(exc))
+                        if is_candidate_harness_crash(exc):
+                            rec["harness_crashed"] = True
+                            rec["outcome"] = "invalid"
+                            rec["reason"] = err_text[-600:]
+                        else:
+                            rec["infra_error"] = True
+                            rec["outcome"] = "error"
+                            rec["reason"] = f"Modal infra error ({type(exc).__name__}): {err_text[:400]}"
+                    else:
+                        rec["lint_passed"] = bool(verdict.lint.passed)
+                        rec["memory_passed"] = (
+                            bool(verdict.memory.passed) if verdict.memory is not None else True
+                        )
+                        rec["exactness_passed"] = bool(verdict.exactness.passed)
+                        rec["kept"] = bool(verdict.kept)
+                        rec["median_gain"] = (
+                            verdict.timing.median_gain if verdict.timing is not None else None
+                        )
+                        if rec["kept"]:
+                            rec["outcome"] = "keep"
+                            rec["reason"] = (
+                                verdict.timing.reason if verdict.timing is not None else "kept"
+                            )
+                        elif not rec["lint_passed"]:
+                            rules = ", ".join(
+                                sorted({f.rule for f in verdict.lint.findings if f.severity == "fail"})
+                            )
+                            rec["outcome"] = "invalid"
+                            rec["reason"] = f"capture lint failed: {rules}"
+                        elif not rec["memory_passed"] and verdict.memory is not None:
+                            rec["outcome"] = "invalid"
+                            rec["reason"] = f"memory gate failed: {verdict.memory.message}"
+                        elif not rec["exactness_passed"]:
+                            rec["outcome"] = "invalid"
+                            rec["reason"] = f"exactness failed: {verdict.exactness.reason}"
+                        elif verdict.timing is not None:
+                            rec["outcome"] = verdict.timing.verdict
+                            rec["reason"] = verdict.timing.reason
+                        else:
+                            rec["outcome"] = "reject"
+                            rec["reason"] = "no timing available"
+
+        # ---- Wave 4: State update ----
+        for i in active_indices:
+            if i not in parsed_by_idx:
+                continue
+            st = states[i]
+            rec = parsed_by_idx[i]
+            turn_reward, category = compute_hierarchical_turn_reward(
+                TurnOutcomeInput(
+                    turn=turn,
+                    infra_error=rec["infra_error"],
+                    finish_reason=rec["finish_reason"],
+                    parse_error=rec["parse_error"],
+                    lint_passed=rec["lint_passed"],
+                    memory_passed=rec["memory_passed"],
+                    harness_crashed=rec["harness_crashed"],
+                    exactness_passed=rec["exactness_passed"],
+                    kept=rec["kept"],
+                    median_gain=rec["median_gain"],
+                    aa_band=aa_band,
+                    prev_category=st.prev_category,
+                ),
+                log2_cap=reward_cap,
+            )
+
+            if turn_reward is None:
+                st.turn_rollouts.append(
+                    TurnRollout(
+                        turn=turn,
+                        prompt_ids=prompt_ids_by_idx[i],
+                        comp_ids=rec["comp_ids"],
+                        comp_logprobs=rec["comp_logprobs"],
+                        reward=None,
+                        category="infra_error",
+                        outcome="error",
+                        reason=rec["reason"],
+                        hypothesis=rec["hypothesis"],
+                        finish_reason=rec["finish_reason"],
+                        cum_speedup=st.cum_speedup,
+                        wall_s=time.monotonic() - turn_t0_by_idx[i],
+                    )
+                )
+                st.valid = False
+                st.infra_error_reason = rec["reason"]
+                continue
+
+            median_gain = rec["median_gain"]
+            kept = rec["kept"]
+            candidate = rec["candidate"]
+            hypothesis = rec["hypothesis"]
+            reason = rec["reason"]
+            outcome = rec["outcome"]
+
+            turn_speedup = 1.0 + max(0.0, float(median_gain or 0.0)) if kept else 1.0
+            recovered = bool(
+                turn >= 2 and kept and st.prev_category in RECOVERY_ELIGIBLE_PREV_CATEGORIES
+            )
+            stacked = bool(turn >= 2 and kept and st.prev_category == "keep")
+            if kept and candidate is not None:
+                st.best_code = candidate
+                st.cum_speedup *= 1.0 + max(0.0, float(median_gain or 0.0))
+
+            if category in ("crash", "exactness_fail", "lint_fail", "memory_fail", "slower") and (
+                hypothesis.strip() or reason.strip()
+            ):
+                label = hypothesis.strip() or f"turn {turn} candidate"
+                entry = f"{label} -- {reason[:240]}"
+                if entry not in st.dead_list:
+                    st.dead_list.append(entry)
+
+            st.history.append(
+                {
+                    "turn": turn,
+                    "hypothesis": hypothesis,
+                    "outcome": outcome,
+                    "median_gain": median_gain,
+                    "reason": reason[:500],
+                }
+            )
+            st.turn_rollouts.append(
+                TurnRollout(
+                    turn=turn,
+                    prompt_ids=prompt_ids_by_idx[i],
+                    comp_ids=rec["comp_ids"],
+                    comp_logprobs=rec["comp_logprobs"],
+                    reward=turn_reward,
+                    category=category,
+                    outcome=outcome,
+                    reason=reason[:500],
+                    hypothesis=hypothesis[:240],
+                    finish_reason=rec["finish_reason"],
+                    kept=kept,
+                    median_gain=median_gain,
+                    turn_speedup=turn_speedup,
+                    cum_speedup=st.cum_speedup,
+                    recovered=recovered,
+                    stacked=stacked,
+                    wall_s=time.monotonic() - turn_t0_by_idx[i],
+                )
+            )
+            st.prev_category = category
+
+    trajectories_by_task: dict[str, list[TrajectoryRollout]] = {t.task_id: [] for t in tasks}
+    for st in states:
+        total_reward = (
+            float(sum(tr.reward for tr in st.turn_rollouts if tr.reward is not None))
+            if st.valid
+            else None
+        )
+        trajectories_by_task[st.task.task_id].append(
+            TrajectoryRollout(
+                task_id=st.task.task_id,
+                group_idx=st.group_idx,
+                turns=st.turn_rollouts,
+                valid=st.valid,
+                total_reward=total_reward,
+                best_speedup=st.cum_speedup,
+                infra_error_reason=st.infra_error_reason,
+            )
+        )
+    for task_id in trajectories_by_task:
+        trajectories_by_task[task_id].sort(key=lambda x: x.group_idx)
+    return trajectories_by_task
+
+
 # --------------------------------------------------------------------------- checkpoint promotion helper
 
 
@@ -752,7 +1353,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--loss-fn",
         default="cispo",
-        choices=["cispo", "importance_sampling", "ppo", "reinforce"],
+        choices=["gspo", "dapo", "cispo", "ppo", "reinforce", "importance_sampling"],
+    )
+    parser.add_argument(
+        "--credit-mode",
+        default="per_turn",
+        choices=["per_turn", "episode"],
+        help="Credit assignment mode: per_turn (v2 discounted return-to-go + Dr.GRPO floor) or episode (v1 sum)",
+    )
+    parser.add_argument("--gamma", type=float, default=DEFAULT_GAMMA, help="Discount factor for per-turn return-to-go")
+    parser.add_argument(
+        "--adv-std-floor",
+        type=float,
+        default=DEFAULT_ADV_STD_FLOOR,
+        help="Dr.GRPO advantage std floor to avoid amplifying micro-variance groups",
+    )
+    parser.add_argument("--adv-clip", type=float, default=DEFAULT_ADV_CLIP, help="Advantage clipping bound [-c, +c]")
+    parser.add_argument(
+        "--reward-cap",
+        type=float,
+        default=REWARD_KEEP_LOG2_CAP,
+        help="Cap on 1.5 * log2(speedup) reward term (v2 default 6.0 covers up to 16x speedup)",
     )
     parser.add_argument("--init-state", default=None, help="Resumable state checkpoint path for load_state()")
     parser.add_argument("--init-adapter", default=None, help="Promoted PEFT model resource for load_adapter()")
@@ -764,6 +1385,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=32)
     parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument(
+        "--step-offset",
+        type=int,
+        default=0,
+        help="Starting step offset for resumed runs (continues global step numbering & cosine LR schedule)",
+    )
     parser.add_argument("--tasks-per-step", type=int, default=4)
     parser.add_argument("--group-size", type=int, default=4)
     parser.add_argument("--turns", type=int, default=2)
@@ -772,7 +1399,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--max-seq-tokens", type=int, default=16384)
     parser.add_argument("--reasoning-effort", default="low")
-    parser.add_argument("--rollout-workers", type=int, default=4)
+    parser.add_argument("--rollout-workers", type=int, default=4, help="Legacy worker flag (unused in wave mode)")
+    parser.add_argument("--sample-workers", type=int, default=12, help="Parallel Fireworks sampling workers per wave")
+    parser.add_argument("--modal-workers", type=int, default=8, help="Parallel Modal GPU eval workers per wave burst")
+    parser.add_argument(
+        "--stratify-levels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Draw level-balanced 50/50 L1 vs L2/L3 task batches per step",
+    )
     parser.add_argument("--gpu", default=DEFAULT_GPU)
     parser.add_argument("--eval-rounds", type=int, default=2)
     parser.add_argument("--aa-band", type=float, default=0.005)
@@ -790,6 +1425,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["none", "num_loss_tokens", "num_sequences"],
     )
     parser.add_argument("--save-every", type=int, default=5)
+    parser.add_argument(
+        "--save-state-every",
+        type=int,
+        default=10,
+        help="Save resumable trainer state checkpoint every N steps (and at final step)",
+    )
     parser.add_argument("--out-dir", type=Path, default=Path("runs/rl_glm53"))
     parser.add_argument("--promote-model-id", default=None)
     parser.add_argument("--delete-session-on-exit", action="store_true")
@@ -839,6 +1480,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "family": family,
         "arm": args.arm,
         "loss_fn": args.loss_fn,
+        "credit_mode": args.credit_mode,
+        "gamma": args.gamma,
+        "adv_std_floor": args.adv_std_floor,
+        "adv_clip": args.adv_clip,
+        "reward_cap": args.reward_cap,
+        "stratify_levels": args.stratify_levels,
+        "sample_workers": args.sample_workers,
+        "modal_workers": args.modal_workers,
+        "save_state_every": args.save_state_every,
+        "step_offset": args.step_offset,
         "tier": args.tier,
         "rank": args.rank,
         "alpha": args.alpha,
@@ -850,13 +1501,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "turns": args.turns,
         "data_tasks": len(all_tasks),
         "checkpoints": [],
+        "state_checkpoints": [],
         "steps_log": [],
     }
 
     rng = random.Random(args.seed)
     task_pool: list[TaskSpec] = []
+    level_pools: dict[str, list[TaskSpec]] = {}
 
     def _next_batch_tasks(k: int) -> list[TaskSpec]:
+        if args.stratify_levels:
+            return sample_stratified_task_batch(all_tasks, k, rng, level_pools)
         chosen: list[TaskSpec] = []
         while len(chosen) < k:
             if not task_pool:
@@ -927,15 +1582,21 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 hardware=f"1x {executor.gpu}",
             )
 
+            total_schedule_steps = args.step_offset + args.steps
+            saved_final_checkpoint = False
+
             for step in range(1, args.steps + 1):
+                global_step = args.step_offset + step
                 step_t0 = time.monotonic()
-                lr_cur = rl_cosine_lr(step, args.steps, args.lr, args.lr_min, args.warmup_steps)
+                lr_cur = rl_cosine_lr(
+                    global_step, total_schedule_steps, args.lr, args.lr_min, args.warmup_steps
+                )
 
                 # Step 4.1: Publish current weights for strictly on-policy sampling
                 if step == 1 and args.init_sampler:
                     sampler_path = args.init_sampler
                 else:
-                    snap = trainer.save_weights_for_sampler(f"rl-step-{step}").result()
+                    snap = trainer.save_weights_for_sampler(f"rl-step-{global_step:03d}").result()
                     sampler_path = getattr(snap, "path", str(snap))
 
                 sampling_client = svc.create_sampling_client(
@@ -943,60 +1604,55 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     training_client=trainer,
                 )
 
-                # Step 4.2: Collect multi-turn on-policy rollouts & Modal L4 verifications
+                # Step 4.2: Synchronized wave-batched multi-turn rollouts & Modal L4 bursts
                 batch_tasks = _next_batch_tasks(args.tasks_per_step)
                 rollout_t0 = time.monotonic()
-                trajectories_by_task: dict[str, list[TrajectoryRollout]] = {t.task_id: [] for t in batch_tasks}
                 try:
-                    with ThreadPoolExecutor(max_workers=max(1, args.rollout_workers)) as pool:
-                        futs = []
-                        for t_idx, task in enumerate(batch_tasks):
-                            for g_idx in range(args.group_size):
-                                rollout_seed = args.seed * 100000 + step * 1000 + t_idx * 100 + g_idx
-                                futs.append(
-                                    pool.submit(
-                                        run_multi_turn_rollout,
-                                        task=task,
-                                        group_idx=g_idx,
-                                        sampling_client=sampling_client,
-                                        adapter=adapter,
-                                        tok=tok,
-                                        tmpl=tmpl,
-                                        stop_strings=stop_strings,
-                                        starts_in_think=starts_in_think,
-                                        template_kwargs=template_kwargs,
-                                        family=family,
-                                        arm=args.arm,
-                                        turns=args.turns,
-                                        aa_band=args.aa_band,
-                                        max_tokens=args.max_tokens,
-                                        temperature=args.temperature,
-                                        top_p=args.top_p,
-                                        reasoning_effort=args.reasoning_effort,
-                                        sample_timeout_s=args.sample_timeout_s,
-                                        base_seed=rollout_seed,
-                                    )
-                                )
-                        for fut in as_completed(futs):
-                            traj = fut.result()
-                            trajectories_by_task[traj.task_id].append(traj)
+                    trajectories_by_task = run_wave_rollouts(
+                        tasks=batch_tasks,
+                        group_size=args.group_size,
+                        sampling_client=sampling_client,
+                        adapter=adapter,
+                        tok=tok,
+                        tmpl=tmpl,
+                        stop_strings=stop_strings,
+                        starts_in_think=starts_in_think,
+                        template_kwargs=template_kwargs,
+                        family=family,
+                        arm=args.arm,
+                        turns=args.turns,
+                        aa_band=args.aa_band,
+                        max_tokens=args.max_tokens,
+                        temperature=args.temperature,
+                        top_p=args.top_p,
+                        reasoning_effort=args.reasoning_effort,
+                        sample_timeout_s=args.sample_timeout_s,
+                        base_seed=args.seed * 100000 + global_step * 1000,
+                        sample_workers=args.sample_workers,
+                        modal_workers=args.modal_workers,
+                        reward_cap=args.reward_cap,
+                    )
                 finally:
                     sampling_client.close()
                 rollout_wall_s = time.monotonic() - rollout_t0
 
                 # Write per-step rollout log for debugging/analysis
-                rollout_log_path = args.out_dir / f"rollouts_step_{step:03d}.jsonl"
+                rollout_log_path = args.out_dir / f"rollouts_step_{global_step:03d}.jsonl"
                 with rollout_log_path.open("w", encoding="utf-8") as rf:
                     for task in batch_tasks:
                         for traj in sorted(trajectories_by_task[task.task_id], key=lambda x: x.group_idx):
+                            turn_returns = (
+                                compute_turn_returns(traj.turns, gamma=args.gamma) if traj.valid else []
+                            )
                             rf.write(
                                 json.dumps(
                                     {
-                                        "step": step,
+                                        "step": global_step,
                                         "task_id": traj.task_id,
                                         "group_idx": traj.group_idx,
                                         "valid": traj.valid,
                                         "total_reward": traj.total_reward,
+                                        "turn_returns": [round(g, 4) for g in turn_returns],
                                         "best_speedup": round(traj.best_speedup, 4),
                                         "infra_error_reason": traj.infra_error_reason,
                                         "turns": [
@@ -1026,7 +1682,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                 + "\n"
                             )
 
-                # Step 4.3: Compute group-relative advantages & construct RL Datums
+                # Step 4.3: Compute advantages & construct RL Datums
                 datums: list[sdk.Datum] = []
                 comp_tokens_trained = 0
                 valid_groups = 0
@@ -1036,15 +1692,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 for task in batch_tasks:
                     group = sorted(trajectories_by_task[task.task_id], key=lambda x: x.group_idx)
                     all_trajs.extend(group)
-                    advs, g_stats = compute_group_advantages(group)
-                    if not advs:
-                        if g_stats.get("skipped_reason") == "zero_variance":
-                            skipped_zero_var_groups += 1
-                        continue
-                    valid_groups += 1
-                    for idx, adv in advs.items():
-                        traj = group[idx]
-                        for tr in traj.turns:
+                    if args.credit_mode == "per_turn":
+                        adv_by_tt, g_stats = compute_turn_group_advantages(
+                            group,
+                            gamma=args.gamma,
+                            std_floor=args.adv_std_floor,
+                            adv_clip=args.adv_clip,
+                        )
+                        if not adv_by_tt:
+                            if g_stats.get("skipped_reason") == "zero_variance":
+                                skipped_zero_var_groups += 1
+                            continue
+                        valid_groups += 1
+                        for (idx, turn_idx), adv in sorted(adv_by_tt.items()):
+                            tr = group[idx].turns[turn_idx]
                             if tr.reward is None or not tr.comp_ids:
                                 continue
                             d = build_rl_datum(
@@ -1057,6 +1718,28 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             if d is not None:
                                 datums.append(d)
                                 comp_tokens_trained += len(tr.comp_ids)
+                    else:
+                        advs, g_stats = compute_group_advantages(group)
+                        if not advs:
+                            if g_stats.get("skipped_reason") == "zero_variance":
+                                skipped_zero_var_groups += 1
+                            continue
+                        valid_groups += 1
+                        for idx, adv in advs.items():
+                            traj = group[idx]
+                            for tr in traj.turns:
+                                if tr.reward is None or not tr.comp_ids:
+                                    continue
+                                d = build_rl_datum(
+                                    tr.prompt_ids,
+                                    tr.comp_ids,
+                                    tr.comp_logprobs,
+                                    adv,
+                                    max_seq_tokens=args.max_seq_tokens,
+                                )
+                                if d is not None:
+                                    datums.append(d)
+                                    comp_tokens_trained += len(tr.comp_ids)
 
                 # Step 4.4: RL policy update
                 train_t0 = time.monotonic()
@@ -1087,6 +1770,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 n_vt = max(1, len(valid_turns))
                 t1_turns = [tr for tr in valid_turns if tr.turn == 1]
                 t2_turns = [tr for tr in valid_turns if tr.turn == 2]
+                t3_turns = [tr for tr in valid_turns if tr.turn == 3]
+                later_turns = [tr for tr in valid_turns if tr.turn >= 2]
 
                 mean_r = sum(ep_rewards) / len(ep_rewards) if ep_rewards else None
                 std_r = (
@@ -1098,13 +1783,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     sum(t.best_speedup for t in valid_trajs) / len(valid_trajs) if valid_trajs else 1.0
                 )
                 max_sp = max((t.best_speedup for t in valid_trajs), default=1.0)
+                level_counts: dict[str, int] = {}
+                for task in batch_tasks:
+                    lvl_key = str(task.metadata.get("level", "unknown"))
+                    level_counts[lvl_key] = level_counts.get(lvl_key, 0) + 1
 
                 step_rec: dict[str, Any] = {
-                    "step": step,
+                    "step": global_step,
                     "lr": round(lr_cur, 8),
                     "sampler_path": sampler_path,
                     "loss_fn": args.loss_fn,
+                    "credit_mode": args.credit_mode,
                     "tasks": [t.task_id for t in batch_tasks],
+                    "level_counts": level_counts,
                     "total_trajectories": len(all_trajs),
                     "valid_trajectories": len(valid_trajs),
                     "infra_error_trajectories": len(infra_trajs),
@@ -1126,15 +1817,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     )
                     if t2_turns
                     else None,
-                    "recovery_rate": round(
-                        sum(1 for tr in t2_turns if tr.recovered) / max(1, len(t2_turns)), 4
+                    "turn3_keep_rate": round(
+                        sum(1 for tr in t3_turns if tr.kept) / max(1, len(t3_turns)), 4
                     )
-                    if t2_turns
+                    if t3_turns
+                    else None,
+                    "recovery_rate": round(
+                        sum(1 for tr in later_turns if tr.recovered) / max(1, len(later_turns)), 4
+                    )
+                    if later_turns
                     else None,
                     "stack_rate": round(
-                        sum(1 for tr in t2_turns if tr.stacked) / max(1, len(t2_turns)), 4
+                        sum(1 for tr in later_turns if tr.stacked) / max(1, len(later_turns)), 4
                     )
-                    if t2_turns
+                    if later_turns
                     else None,
                     "crash_rate": round(sum(1 for tr in valid_turns if tr.category == "crash") / n_vt, 4),
                     "exactness_fail_rate": round(
@@ -1158,26 +1854,46 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     "wall_s": round(time.monotonic() - step_t0, 2),
                 }
 
-                # Periodic checkpoints
-                if args.save_every > 0 and step % args.save_every == 0 and step < args.steps:
-                    ckpt_snap = trainer.save_weights_for_sampler(f"rl-ckpt-step-{step}").result()
-                    ckpt_state = trainer.save_state(f"rl-state-step-{step}").result()
-                    step_rec["ckpt_sampler_path"] = getattr(ckpt_snap, "path", str(ckpt_snap))
-                    step_rec["ckpt_state_path"] = getattr(ckpt_state, "path", str(ckpt_state))
-                    summary["checkpoints"].append(
-                        {
-                            "step": step,
-                            "sampler_path": step_rec["ckpt_sampler_path"],
-                            "state_path": step_rec["ckpt_state_path"],
-                        }
-                    )
+                # Periodic & final checkpoints (decoupled sampler vs resumable state checkpoints)
+                is_final_step = step == args.steps
+                save_sampler_now = is_final_step or (
+                    args.save_every > 0 and global_step % args.save_every == 0
+                )
+                save_state_now = is_final_step or (
+                    args.save_state_every > 0 and global_step % args.save_state_every == 0
+                )
+                if save_sampler_now or save_state_now:
+                    ckpt_entry: dict[str, Any] = {"step": global_step}
+                    if save_sampler_now:
+                        snap_name = "rl-final" if is_final_step else f"rl-ckpt-step-{global_step:03d}"
+                        ckpt_snap = trainer.save_weights_for_sampler(snap_name).result()
+                        ckpt_sampler_path = getattr(ckpt_snap, "path", str(ckpt_snap))
+                        step_rec["ckpt_sampler_path"] = ckpt_sampler_path
+                        ckpt_entry["sampler_path"] = ckpt_sampler_path
+                        if is_final_step:
+                            summary["final_sampler_path"] = ckpt_sampler_path
+                    if save_state_now:
+                        state_name = f"rl-state-step-{global_step:03d}"
+                        ckpt_state = trainer.save_state(state_name).result()
+                        ckpt_state_path = getattr(ckpt_state, "path", str(ckpt_state))
+                        step_rec["ckpt_state_path"] = ckpt_state_path
+                        step_rec["state_path"] = ckpt_state_path
+                        ckpt_entry["state_path"] = ckpt_state_path
+                        summary["state_checkpoints"].append(
+                            {"step": global_step, "state_path": ckpt_state_path}
+                        )
+                        if is_final_step:
+                            summary["final_state_path"] = ckpt_state_path
+                    summary["checkpoints"].append(ckpt_entry)
+                    if is_final_step:
+                        saved_final_checkpoint = True
 
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
                 summary["steps_log"].append(step_rec)
 
                 print(
-                    f"      step {step}/{args.steps}: "
+                    f"      step {global_step}/{total_schedule_steps}: "
                     f"mean_r={step_rec['mean_reward']} keep={step_rec['keep_rate']:.2f} "
                     f"crash={step_rec['crash_rate']:.2f} ex_fail={step_rec['exactness_fail_rate']:.2f} "
                     f"mean_sp={step_rec['mean_speedup']:.3f}x "
@@ -1186,18 +1902,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     f"(rollout={rollout_wall_s:.1f}s train={train_wall_s:.1f}s)"
                 )
 
-        # Save final checkpoint
-        final_snap = trainer.save_weights_for_sampler("rl-final").result()
-        final_state = trainer.save_state("rl-state-final").result()
-        summary["final_sampler_path"] = getattr(final_snap, "path", str(final_snap))
-        summary["final_state_path"] = getattr(final_state, "path", str(final_state))
-        summary["checkpoints"].append(
-            {
-                "step": args.steps,
-                "sampler_path": summary["final_sampler_path"],
-                "state_path": summary["final_state_path"],
-            }
-        )
+        # Fallback final checkpoint save (e.g. if --steps 0)
+        if not saved_final_checkpoint:
+            final_global_step = args.step_offset + args.steps
+            final_snap = trainer.save_weights_for_sampler("rl-final").result()
+            final_state = trainer.save_state(f"rl-state-step-{final_global_step:03d}").result()
+            summary["final_sampler_path"] = getattr(final_snap, "path", str(final_snap))
+            summary["final_state_path"] = getattr(final_state, "path", str(final_state))
+            summary["state_checkpoints"].append(
+                {"step": final_global_step, "state_path": summary["final_state_path"]}
+            )
+            summary["checkpoints"].append(
+                {
+                    "step": final_global_step,
+                    "sampler_path": summary["final_sampler_path"],
+                    "state_path": summary["final_state_path"],
+                }
+            )
 
         if args.promote_model_id and session_name:
             print(f"      Promoting latest checkpoint to '{args.promote_model_id}'...")

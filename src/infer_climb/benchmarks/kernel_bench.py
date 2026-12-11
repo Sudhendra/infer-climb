@@ -420,8 +420,12 @@ class KernelBenchAdapter(BenchmarkAdapter):
         harness_src = generate_timing_harness(seeds=self.seeds, rounds=self.rounds)
         return self.executor(harness_src, base_src, cand_src, secrets.token_hex(16), self.timeout_s, ref_src=ref_src)
 
+    def lint_only(self, task: TaskSpec, candidate_code: str) -> Any:
+        """Run static anti-hack capture lint locally on CPU without touching the GPU executor."""
+        return lint_patch(candidate_code, task.baseline_code, mode="kernel")
+
     def evaluate(self, task: TaskSpec, candidate_code: str, aa_band: float = 0.005) -> StepVerdict:
-        lint = lint_patch(candidate_code, task.baseline_code, mode="kernel")
+        lint = self.lint_only(task, candidate_code)
         if not lint.passed:
             skipped = ExactnessResult(
                 passed=False, max_abs_err=None, rel_err=None, kl_div=None, agreement=None,

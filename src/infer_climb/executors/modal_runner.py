@@ -38,7 +38,7 @@ DEFAULT_GPU = "L4"
 SUPPORTED_GPUS = ("T4", "L4", "A10G", "L40S", "A100", "A100-40GB", "A100-80GB", "H100")
 DEFAULT_TIMEOUT_S = 180
 CONTAINER_SLACK_S = 120  # container start, file writes and result transfer on top of the harness
-WARM_CONTAINER_S = 600  # keep the GPU container alive across LLM turns (L4: ~$0.13 per idle window)
+WARM_CONTAINER_S = 30  # spin down 30s after each wave burst instead of idling across LLM sampling waves
 
 CUDA_HOME = "/usr/local/cuda"
 TORCH_EXTENSIONS_DIR = "/tmp/torch_ext"
@@ -79,8 +79,8 @@ def container_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
 @app.function(
     image=image,
     gpu=DEFAULT_GPU,
-    cpu=4.0,
-    memory=16384,
+    cpu=2.0,
+    memory=8192,
     timeout=DEFAULT_TIMEOUT_S + CONTAINER_SLACK_S,
     scaledown_window=WARM_CONTAINER_S,
     block_network=True,

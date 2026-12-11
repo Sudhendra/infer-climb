@@ -7,7 +7,7 @@ import pytest
 
 from infer_climb.benchmarks.iso_bench import IsoBenchAdapter
 from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter, generate_timing_harness
-from infer_climb.executors.modal_runner import ModalKernelExecutor, container_env, normalize_gpu
+from infer_climb.executors.modal_runner import WARM_CONTAINER_S, ModalKernelExecutor, container_env, normalize_gpu
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PILOT_20 = REPO_ROOT / "benchmarks" / "kernelbench_pilot_20.jsonl"
@@ -82,6 +82,10 @@ def test_normalize_gpu_accepts_cheap_and_rejects_invalid() -> None:
     assert normalize_gpu("l40s") == "L40S"
     with pytest.raises(ValueError, match="unsupported Modal GPU"):
         normalize_gpu("RTX9999")
+
+
+def test_modal_warm_container_and_resources_v2() -> None:
+    assert WARM_CONTAINER_S == 30
 
 
 def test_modal_executor_nonce_and_calibrate_aa_mocked() -> None:

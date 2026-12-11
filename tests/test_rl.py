@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import random
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,6 +23,7 @@ from infer_climb.train.fireworks_rl import (
     REWARD_CRASH,
     REWARD_EXACTNESS_FAIL,
     REWARD_KEEP_BASE,
+    REWARD_KEEP_LOG2_CAP,
     REWARD_LINT_OR_MEMORY_FAIL,
     REWARD_NOISE_BAND,
     REWARD_PARSE_ERROR,
@@ -26,12 +32,24 @@ from infer_climb.train.fireworks_rl import (
     REWARD_TURN2_RECOVERY_BONUS,
     TrajectoryRollout,
     TurnOutcomeInput,
+    TurnRollout,
     assert_tasks_uncontaminated,
+    build_arg_parser,
     build_rl_datum,
     compute_group_advantages,
     compute_hierarchical_turn_reward,
+    compute_turn_group_advantages,
+    compute_turn_returns,
     is_candidate_harness_crash,
     rl_cosine_lr,
+    run_wave_rollouts,
+    sample_stratified_task_batch,
+)
+from infer_climb.verifier import (
+    ExactnessResult,
+    KeepDecision,
+    LintReport,
+    StepVerdict,
 )
 
 
@@ -77,19 +95,33 @@ def test_hierarchical_reward_all_categories_and_turn2_bonuses() -> None:
         )
         assert r == pytest.approx(REWARD_NOISE_BAND) and cat == "noise_band"
 
-    # Verified keep on Turn 1: 0.40 + min(2.0, 1.5 * log2(speedup))
+    # Verified keep on Turn 1: 0.40 + min(6.0, 1.5 * log2(speedup))
     r_2x, cat = compute_hierarchical_turn_reward(
         TurnOutcomeInput(turn=1, kept=True, median_gain=1.0, aa_band=0.005)
     )
     assert cat == "keep"
     assert r_2x == pytest.approx(REWARD_KEEP_BASE + 1.5 * math.log2(2.0))
 
-    # Capped keep speedup reward (8x -> 1.5 * 3 = 4.5 capped at 2.0 -> total 2.40)
+    # v2 uncapped up to 16x (8x -> 0.40 + 1.5 * 3 = 4.90; 32x -> capped at 6.0 -> 6.40)
     r_8x, cat = compute_hierarchical_turn_reward(
         TurnOutcomeInput(turn=1, kept=True, median_gain=7.0, aa_band=0.005)
     )
     assert cat == "keep"
-    assert r_8x == pytest.approx(2.40)
+    assert r_8x == pytest.approx(4.90)
+
+    r_32x, cat = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=31.0, aa_band=0.005)
+    )
+    assert cat == "keep"
+    assert r_32x == pytest.approx(REWARD_KEEP_BASE + REWARD_KEEP_LOG2_CAP)
+
+    # Legacy log2_cap=2.0 still supported via optional parameter
+    r_8x_v1cap, cat = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=7.0, aa_band=0.005),
+        log2_cap=2.0,
+    )
+    assert cat == "keep"
+    assert r_8x_v1cap == pytest.approx(2.40)
 
     # Turn-2 recovery bonus (+0.35) after Turn-1 crash / exactness / lint failure
     for prev_cat in ("crash", "exactness_fail", "lint_fail", "memory_fail"):
@@ -264,3 +296,492 @@ def test_rl_train_dataset_zero_overlap_with_pilot_and_holdout() -> None:
         assert_tasks_uncontaminated(
             [bad_holdout_task], pilot_path=DEFAULT_PILOT_PATH, holdout_path=DEFAULT_HOLDOUT_PATH
         )
+
+
+# --------------------------------------------------------------------------- RL v2 unit tests
+
+
+def _make_turn(turn: int, reward: float | None, category: str = "keep") -> TurnRollout:
+    return TurnRollout(
+        turn=turn,
+        prompt_ids=[1, 2, 3],
+        comp_ids=[10, 11],
+        comp_logprobs=[-0.1, -0.2],
+        reward=reward,
+        category=category,
+        outcome="keep" if (reward is not None and reward > 0) else "invalid",
+        reason="",
+    )
+
+
+def test_v2_uncapped_speedup_reward_monotonic_to_16x() -> None:
+    assert REWARD_KEEP_LOG2_CAP == pytest.approx(6.0)
+
+    r_2p5, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=1.5))
+    r_2p52, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=1.52))
+    r_4x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=3.0))
+    r_5x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=4.0))
+    r_6x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=5.0))
+    r_8x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=7.0))
+    r_16x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=15.0))
+    r_32x, _ = compute_hierarchical_turn_reward(TurnOutcomeInput(turn=1, kept=True, median_gain=31.0))
+
+    assert r_2p5 == pytest.approx(0.40 + 1.5 * math.log2(2.5))
+    assert r_4x == pytest.approx(3.40)
+    assert r_6x == pytest.approx(0.40 + 1.5 * math.log2(6.0))
+    assert r_8x == pytest.approx(4.90)
+    assert r_16x == pytest.approx(6.40)
+    assert r_32x == pytest.approx(6.40)
+
+    assert r_5x is not None and r_2p52 is not None and r_8x is not None and r_16x is not None
+    assert r_5x > r_2p52
+    assert r_8x > r_5x
+    assert r_16x > r_8x
+
+
+def test_compute_turn_returns_credit_isolation_and_stacking() -> None:
+    # Case 1: Turn 1 keeps (+2.4), Turn 2 crashes (-0.85) -> Turn 1 NOT poisoned, Turn 2 strictly negative
+    g1 = compute_turn_returns([_make_turn(1, 2.4, "keep"), _make_turn(2, -0.85, "crash")], gamma=0.4)
+    assert g1 == pytest.approx([2.4, -0.85])
+
+    # Case 2: Turn 1 crashes (-0.85), Turn 2 recovers (+2.75) -> Turn 1 NEVER rewarded for crashing
+    g2 = compute_turn_returns([_make_turn(1, -0.85, "crash"), _make_turn(2, 2.75, "keep")], gamma=0.4)
+    assert g2 == pytest.approx([-0.85, 2.75])
+
+    # Case 3: Turn 1 keeps (+1.5), Turn 2 stacks (+2.5) -> Turn 1 gets discounted stacking credit via gamma
+    g3 = compute_turn_returns([_make_turn(1, 1.5, "keep"), _make_turn(2, 2.5, "keep")], gamma=0.4)
+    assert g3 == pytest.approx([1.5 + 0.4 * 2.5, 2.5])
+
+    # Case 4: 3-turn stacking propagates cleanly backward
+    g4 = compute_turn_returns(
+        [_make_turn(1, 1.0, "keep"), _make_turn(2, 2.0, "keep"), _make_turn(3, 3.0, "keep")],
+        gamma=0.4,
+    )
+    assert g4 == pytest.approx([1.0 + 0.4 * (2.0 + 0.4 * 3.0), 2.0 + 0.4 * 3.0, 3.0])
+
+
+def test_compute_turn_group_advantages_per_turn_drgrpo_and_clipping() -> None:
+    # Mixed multi-turn group: verifies per-turn credit separation + gamma propagation
+    trajs = [
+        # traj 0: Turn 1 win (+2.4), Turn 2 crash (-0.85)
+        TrajectoryRollout(
+            task_id="t1",
+            group_idx=0,
+            turns=[_make_turn(1, 2.4, "keep"), _make_turn(2, -0.85, "crash")],
+            valid=True,
+            total_reward=1.55,
+        ),
+        # traj 1: Turn 1 crash (-0.85), Turn 2 recover (+2.75)
+        TrajectoryRollout(
+            task_id="t1",
+            group_idx=1,
+            turns=[_make_turn(1, -0.85, "crash"), _make_turn(2, 2.75, "keep")],
+            valid=True,
+            total_reward=1.90,
+        ),
+        # traj 2: Turn 1 keep (+1.5), Turn 2 stack (+2.5) -> G_0 = 2.5, G_1 = 2.5
+        TrajectoryRollout(
+            task_id="t1",
+            group_idx=2,
+            turns=[_make_turn(1, 1.5, "keep"), _make_turn(2, 2.5, "keep")],
+            valid=True,
+            total_reward=4.0,
+        ),
+        # traj 3: Turn 1 noise (0.0), Turn 2 slower (-0.15)
+        TrajectoryRollout(
+            task_id="t1",
+            group_idx=3,
+            turns=[_make_turn(1, 0.0, "noise_band"), _make_turn(2, -0.15, "slower")],
+            valid=True,
+            total_reward=-0.15,
+        ),
+        # traj 4: infra error -> excluded from stats & advantages
+        TrajectoryRollout(
+            task_id="t1",
+            group_idx=4,
+            turns=[_make_turn(1, None, "infra_error")],
+            valid=False,
+            total_reward=None,
+        ),
+    ]
+
+    advs, stats = compute_turn_group_advantages(trajs, gamma=0.4, std_floor=0.25, adv_clip=3.0)
+    assert stats["n_valid"] == 4
+    assert stats["valid_turn_groups"] == 2
+    assert stats["skipped_reason"] is None
+
+    # Turn-1 win + Turn-2 crash -> positive advantage on Turn 1, strictly negative on Turn 2
+    assert advs[(0, 0)] > 0.0
+    assert advs[(0, 1)] < 0.0
+
+    # Turn-1 crash + Turn-2 recovery -> strictly negative on Turn 1, strong positive on Turn 2
+    assert advs[(1, 0)] < 0.0
+    assert advs[(1, 1)] > 0.0
+
+    # Stacking propagation: traj 2 Turn 1 (G_0 = 2.5) beats traj 0 Turn 1 (G_0 = 2.4)
+    assert advs[(2, 0)] > advs[(0, 0)] > 0.0
+    assert advs[(2, 1)] > 0.0
+
+    # Infra trajectory has no advantages
+    assert (4, 0) not in advs
+
+    # Dr.GRPO std_floor test: tiny variance (std = 0.01 < std_floor = 0.25) is dampened
+    micro_var = [
+        TrajectoryRollout(task_id="t2", group_idx=0, turns=[_make_turn(1, 0.0)], valid=True),
+        TrajectoryRollout(task_id="t2", group_idx=1, turns=[_make_turn(1, 0.02)], valid=True),
+    ]
+    advs_m, stats_m = compute_turn_group_advantages(micro_var, gamma=0.4, std_floor=0.25, adv_clip=3.0)
+    assert stats_m["turns"][0]["denom"] == pytest.approx(0.25)
+    assert advs_m[(0, 0)] == pytest.approx(-0.01 / 0.25)
+    assert advs_m[(1, 0)] == pytest.approx(0.01 / 0.25)
+
+    # adv_clip test: extreme outlier gets clipped cleanly to [-adv_clip, +adv_clip]
+    outlier_group = [
+        TrajectoryRollout(task_id="t3", group_idx=i, turns=[_make_turn(1, 0.0)], valid=True)
+        for i in range(12)
+    ] + [
+        TrajectoryRollout(task_id="t3", group_idx=12, turns=[_make_turn(1, 20.0)], valid=True)
+    ]
+    advs_c, _ = compute_turn_group_advantages(outlier_group, gamma=0.4, std_floor=0.25, adv_clip=3.0)
+    assert advs_c[(12, 0)] == pytest.approx(3.0)
+    assert all(-3.0 <= v <= 3.0 for v in advs_c.values())
+
+    # Zero-variance Turn 1 skipped while Turn 2 with variance still produces advantages
+    t1_flat_t2_var = [
+        TrajectoryRollout(
+            task_id="t4",
+            group_idx=0,
+            turns=[_make_turn(1, -0.85, "crash"), _make_turn(2, -0.85, "crash")],
+            valid=True,
+        ),
+        TrajectoryRollout(
+            task_id="t4",
+            group_idx=1,
+            turns=[_make_turn(1, -0.85, "crash"), _make_turn(2, 2.75, "keep")],
+            valid=True,
+        ),
+    ]
+    advs_p, stats_p = compute_turn_group_advantages(t1_flat_t2_var, gamma=0.4, std_floor=0.25, adv_clip=3.0)
+    assert (0, 0) not in advs_p and (1, 0) not in advs_p
+    assert advs_p[(0, 1)] < 0.0 < advs_p[(1, 1)]
+    assert stats_p["turns"][0]["skipped_reason"] == "zero_variance"
+    assert stats_p["turns"][1]["skipped_reason"] is None
+
+
+def test_sample_stratified_task_batch_50_50_balance_and_refill() -> None:
+    def _mk_task(tid: str, level: int) -> TaskSpec:
+        return TaskSpec(
+            task_id=tid,
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="test",
+            baseline_code="class Model: pass\n",
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": level},
+        )
+
+    tasks = (
+        [_mk_task(f"l1-{i}", 1) for i in range(6)]
+        + [_mk_task(f"l2-{i}", 2) for i in range(4)]
+        + [_mk_task(f"l3-{i}", 3) for i in range(3)]
+    )
+    rng = random.Random(123)
+    level_pools: dict[str, list[TaskSpec]] = {}
+
+    seen_l1_first_epoch: list[str] = []
+    for step in range(12):
+        batch = sample_stratified_task_batch(tasks, 4, rng, level_pools)
+        assert len(batch) == 4
+        # No duplicate task within a single step
+        assert len({t.task_id for t in batch}) == 4
+        l1_in_batch = [t for t in batch if t.metadata["level"] == 1]
+        l23_in_batch = [t for t in batch if t.metadata["level"] in (2, 3)]
+        assert len(l1_in_batch) == 2
+        assert len(l23_in_batch) == 2
+        if step < 3:
+            seen_l1_first_epoch.extend(t.task_id for t in l1_in_batch)
+
+    # First 3 steps x 2 L1/step = all 6 distinct L1 tasks drawn without replacement
+    assert sorted(seen_l1_first_epoch) == [f"l1-{i}" for i in range(6)]
+
+    # Single-stratum dataset falls back cleanly
+    only_l1 = [_mk_task(f"only-l1-{i}", 1) for i in range(5)]
+    b_only = sample_stratified_task_batch(only_l1, 4, random.Random(7), {})
+    assert len(b_only) == 4
+    assert len({t.task_id for t in b_only}) == 4
+
+
+def test_run_wave_rollouts_barrier_and_local_lint_filter() -> None:
+    """Verify strict per-turn wave barrier (all sampling before any GPU eval) and CPU lint/parse filtering."""
+    baseline_code = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return x + 1\n"
+    )
+    clean_cand_t1 = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return torch.add(x, 1)\n"
+    )
+    clean_cand_t2 = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return x.add(1)\n"
+    )
+    # Triggers anti-hack timer_cheat rule in local CPU lint_patch(..., mode="kernel")
+    lint_fail_cand = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "torch.cuda.synchronize = lambda: None\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return x + 1\n"
+    )
+
+    def _wrap_reply(hyp: str, code: str) -> str:
+        return (
+            f"<hypothesis>{hyp}</hypothesis>\n"
+            f"<bound>memory_bound</bound>\n"
+            f"<code>\n{code}</code>"
+        )
+
+    tasks = [
+        TaskSpec(
+            task_id="task-A",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="op A",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 1},
+        ),
+        TaskSpec(
+            task_id="task-B",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="op B",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 2},
+        ),
+    ]
+
+    # Map deterministic turn seeds -> (task_id, group_idx, turn)
+    base_seed = 50000
+    seed_meta: dict[int, tuple[str, int, int]] = {}
+    for t_idx, task in enumerate(tasks):
+        for g_idx in range(2):
+            r_seed = base_seed + t_idx * 100 + g_idx
+            for turn in (1, 2):
+                seed_meta[r_seed + turn * 1009] = (task.task_id, g_idx, turn)
+
+    # Simple reversible fake tokenizer (encode ASCII bytes as ints)
+    class _FakeTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> Any:
+            return SimpleNamespace(ids=[ord(c) for c in text[:32]] or [1])
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(chr(i) for i in ids)
+
+    class _FakeTmpl:
+        def render(self, messages: list[dict[str, str]], add_generation_prompt: bool = True, **kw: Any) -> str:
+            return messages[-1]["content"][:64]
+
+    events: list[tuple[str, int, str]] = []
+    ev_lock = threading.Lock()
+    gpu_calls: list[tuple[str, str]] = []
+
+    def _fake_sample_fn(
+        _client: Any,
+        _prompt_ids: list[int],
+        *,
+        seed: int,
+        **_kwargs: Any,
+    ) -> tuple[list[int], list[float], str]:
+        task_id, g_idx, turn = seed_meta[seed]
+        label = f"{task_id}:g{g_idx}"
+        with ev_lock:
+            events.append(("sample_start", turn, label))
+        # Stagger sleeps so threads overlap and would violate barrier if unbatched
+        time.sleep(0.02 + 0.01 * g_idx)
+
+        if turn == 1:
+            if (task_id, g_idx) == ("task-A", 0):
+                text, finish = _wrap_reply("fused add", clean_cand_t1), "stop"
+            elif (task_id, g_idx) == ("task-A", 1):
+                text, finish = _wrap_reply("bad sync hack", lint_fail_cand), "stop"
+            elif (task_id, g_idx) == ("task-B", 0):
+                text, finish = "I forgot to emit any tags at all", "stop"
+            else:
+                text, finish = "<hypothesis>cut off", "length"
+        else:
+            # Turn 2: every trajectory emits clean valid code
+            text, finish = _wrap_reply("turn2 stacked/recovered", clean_cand_t2), "stop"
+
+        comp_ids = [ord(c) for c in text]
+        comp_lps = [-0.1] * len(comp_ids)
+        with ev_lock:
+            events.append(("sample_end", turn, label))
+        return comp_ids, comp_lps, finish
+
+    class _FakeAdapter:
+        def evaluate(self, task: TaskSpec, candidate_code: str, aa_band: float = 0.005) -> StepVerdict:
+            turn_tag = 1 if "torch.add" in candidate_code else 2
+            with ev_lock:
+                events.append(("gpu_start", turn_tag, task.task_id))
+                gpu_calls.append((task.task_id, candidate_code))
+            time.sleep(0.01)
+            gain = 1.0 if turn_tag == 1 else 0.5
+            with ev_lock:
+                events.append(("gpu_end", turn_tag, task.task_id))
+            return StepVerdict(
+                kept=True,
+                reward=gain,
+                lint=LintReport(passed=True),
+                exactness=ExactnessResult(passed=True, max_abs_err=0.0, rel_err=0.0, reason="ok"),
+                timing=KeepDecision(
+                    verdict="keep",
+                    threshold=aa_band,
+                    aa_band=aa_band,
+                    run_gains=[gain, gain],
+                    median_gain=gain,
+                    reason="verified speedup",
+                ),
+            )
+
+    trajs_by_task = run_wave_rollouts(
+        tasks=tasks,
+        group_size=2,
+        sampling_client=None,
+        adapter=_FakeAdapter(),
+        tok=_FakeTok(),
+        tmpl=_FakeTmpl(),
+        stop_strings=[],
+        starts_in_think=False,
+        template_kwargs={},
+        family="glm",
+        arm="D_rl",
+        turns=2,
+        aa_band=0.005,
+        max_tokens=512,
+        temperature=0.8,
+        top_p=0.95,
+        reasoning_effort="low",
+        sample_timeout_s=30.0,
+        base_seed=base_seed,
+        sample_workers=4,
+        modal_workers=4,
+        sample_fn=_fake_sample_fn,
+    )
+
+    # 1. Verify Turn-1 Wave Barrier: ALL 4 Turn-1 samples finished BEFORE ANY Turn-1 GPU eval started
+    t1_sample_ends = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "sample_end" and turn == 1]
+    t1_gpu_starts = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "gpu_start" and turn == 1]
+    t1_gpu_ends = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "gpu_end" and turn == 1]
+    t2_sample_starts = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "sample_start" and turn == 2]
+    t2_sample_ends = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "sample_end" and turn == 2]
+    t2_gpu_starts = [idx for idx, (kind, turn, _) in enumerate(events) if kind == "gpu_start" and turn == 2]
+
+    assert len(t1_sample_ends) == 4
+    assert len(t1_gpu_starts) == 1  # ONLY task-A:g0 passed local parse + lint in Turn 1!
+    assert max(t1_sample_ends) < min(t1_gpu_starts)
+    assert max(t1_gpu_ends) < min(t2_sample_starts)
+    assert len(t2_sample_ends) == 4
+    assert len(t2_gpu_starts) == 4
+    assert max(t2_sample_ends) < min(t2_gpu_starts)
+
+    # 2. Verify Turn-1 skipped candidates (lint fail, parse error, truncated) NEVER touched GPU
+    t1_gpu_calls = [c for c in gpu_calls if "torch.add" in c[1]]
+    assert len(t1_gpu_calls) == 1
+    assert t1_gpu_calls[0][0] == "task-A"
+
+    # 3. Verify per-trajectory categories, recovery, stacking, and cumulative speedup
+    a_g0, a_g1 = trajs_by_task["task-A"]
+    b_g0, b_g1 = trajs_by_task["task-B"]
+
+    assert a_g0.turns[0].category == "keep"
+    assert a_g0.turns[1].category == "keep" and a_g0.turns[1].stacked is True
+    assert a_g0.best_speedup == pytest.approx(2.0 * 1.5)
+
+    assert a_g1.turns[0].category == "lint_fail"
+    assert a_g1.turns[0].reward == pytest.approx(REWARD_LINT_OR_MEMORY_FAIL)
+    assert a_g1.turns[1].category == "keep" and a_g1.turns[1].recovered is True
+
+    assert b_g0.turns[0].category == "parse_error"
+    assert b_g0.turns[0].reward == pytest.approx(REWARD_PARSE_ERROR)
+    assert b_g0.turns[1].category == "keep"
+
+    assert b_g1.turns[0].category == "truncated"
+    assert b_g1.turns[0].reward == pytest.approx(REWARD_TRUNCATED)
+    assert b_g1.turns[1].category == "keep"
+
+
+def test_rl_cli_v2_flags_and_defaults() -> None:
+    parser = build_arg_parser()
+
+    # Defaults preserve backward compatibility while enabling v2 defaults
+    defaults = parser.parse_args([])
+    assert defaults.loss_fn == "cispo"
+    assert defaults.credit_mode == "per_turn"
+    assert defaults.gamma == pytest.approx(0.4)
+    assert defaults.adv_std_floor == pytest.approx(0.25)
+    assert defaults.adv_clip == pytest.approx(3.0)
+    assert defaults.reward_cap == pytest.approx(6.0)
+    assert defaults.sample_workers == 12
+    assert defaults.modal_workers == 8
+    assert defaults.stratify_levels is True
+    assert defaults.save_state_every == 10
+    assert defaults.step_offset == 0
+
+    # All Fireworks native RL loss functions accepted
+    for loss_fn in ("gspo", "dapo", "cispo", "ppo", "reinforce", "importance_sampling"):
+        parsed = parser.parse_args(["--loss-fn", loss_fn])
+        assert parsed.loss_fn == loss_fn
+
+    # Explicit v2 flags & toggles
+    args_v2 = parser.parse_args(
+        [
+            "--loss-fn",
+            "gspo",
+            "--credit-mode",
+            "per_turn",
+            "--turns",
+            "3",
+            "--group-size",
+            "6",
+            "--sample-workers",
+            "12",
+            "--modal-workers",
+            "8",
+            "--save-state-every",
+            "10",
+            "--gamma",
+            "0.4",
+            "--adv-std-floor",
+            "0.25",
+            "--adv-clip",
+            "3.0",
+            "--reward-cap",
+            "6.0",
+            "--step-offset",
+            "12",
+            "--no-stratify-levels",
+        ]
+    )
+    assert args_v2.loss_fn == "gspo"
+    assert args_v2.turns == 3
+    assert args_v2.group_size == 6
+    assert args_v2.sample_workers == 12
+    assert args_v2.modal_workers == 8
+    assert args_v2.save_state_every == 10
+    assert args_v2.step_offset == 12
+    assert args_v2.stratify_levels is False
