@@ -7,6 +7,10 @@ from infer_climb.loop.method_prompt import (
     format_turn_state,
     parse_llm_response,
 )
+from infer_climb.loop.providers import (
+    AnthropicMessagesClient,
+    GeminiGenerateContentClient,
+)
 from infer_climb.loop.runner import (
     HillClimbConfig,
     LLMClient,
@@ -29,6 +33,8 @@ __all__ = [
     "LLMClient",
     "LLMResponse",
     "OpenAICompatClient",
+    "AnthropicMessagesClient",
+    "GeminiGenerateContentClient",
     "MockLLMClient",
     "HillClimbConfig",
     "run_hill_climb",

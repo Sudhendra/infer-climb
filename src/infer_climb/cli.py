@@ -23,6 +23,10 @@ from infer_climb.benchmarks.trap_eval import (
     score_trap_predictions,
 )
 from infer_climb.loop.method_prompt import ARMS
+from infer_climb.loop.providers import (
+    AnthropicMessagesClient,
+    GeminiGenerateContentClient,
+)
 from infer_climb.loop.runner import (
     DEFAULT_MAX_TOKENS,
     HillClimbConfig,
@@ -99,6 +103,10 @@ def _make_llm(
             hf_tokenizer=resolved_tok,
             reasoning_effort=reasoning_effort or "medium",
         )
+    if model.startswith(("claude-", "anthropic/")) and base_url == DEFAULT_BASE_URL:
+        return AnthropicMessagesClient(model=model, api_key=api_key, reasoning_effort=reasoning_effort)
+    if model.startswith(("gemini-", "google/")) and base_url == DEFAULT_BASE_URL:
+        return GeminiGenerateContentClient(model=model, api_key=api_key, reasoning_effort=reasoning_effort)
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else None
     return OpenAICompatClient(
         base_url=_resolve_base_url(model, base_url),
@@ -209,6 +217,9 @@ def trap_eval(
     cases_out: Optional[Path] = typer.Option(None, help="Append one JSONL row per case (raw reply, usage, KB hits)."),
     max_tokens: int = typer.Option(DEFAULT_MAX_TOKENS, help="Max completion tokens per call."),
     temperature: float = typer.Option(0.0, help="Sampling temperature."),
+    reasoning_effort: Optional[str] = typer.Option(
+        None, help="Optional reasoning effort (e.g. low | medium | high | xhigh)."
+    ),
     seed: Optional[int] = typer.Option(42, help="Sampling seed (repeat r uses seed + r)."),
     repeats: int = typer.Option(1, min=1, help="Identical runs per case; >1 reports mean/std and A/A agreement."),
     workers: int = typer.Option(4, min=1, help="Concurrent requests."),
@@ -224,7 +235,7 @@ def trap_eval(
         llm = (
             MockLLMClient(responses=["<label>reject</label>"])
             if model == "mock"
-            else _make_llm(model, base_url, api_key, hf_tokenizer=hf_tokenizer)
+            else _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort, hf_tokenizer=hf_tokenizer)
         )
         report = run_trap_eval(
             cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,

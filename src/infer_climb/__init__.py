@@ -11,6 +11,8 @@ from infer_climb.benchmarks import (
     score_trap_predictions,
 )
 from infer_climb.loop import (
+    AnthropicMessagesClient,
+    GeminiGenerateContentClient,
     HillClimbConfig,
     LLMClient,
     MockLLMClient,
@@ -60,6 +62,8 @@ __all__ = [
     "summarize_trajectory",
     "LLMClient",
     "OpenAICompatClient",
+    "AnthropicMessagesClient",
+    "GeminiGenerateContentClient",
     "MockLLMClient",
     "HillClimbConfig",
     "run_hill_climb",
