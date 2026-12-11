@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -15,7 +16,7 @@ from infer_climb.tools import (
     summarize_profile,
 )
 
-REAL_LXE_REPO = Path("/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization")
+REAL_LXE_REPO = Path(os.environ.get("LXE_LOCAL_REPO", "../inference-optimization"))
 TRAP_SUITE = Path(__file__).resolve().parents[1] / "traps" / "okc_trap_suite_v1.jsonl"
 OKC = "other:sudhendra-okc-2026"
 

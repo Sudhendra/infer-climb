@@ -28,8 +28,11 @@ from infer_climb.loop.runner import OpenAICompatClient
 
 FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
 DEFAULT_MODEL = "accounts/fireworks/models/glm-5p3-flash"
-DEFAULT_SQLITE = Path(
-    "/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization/browser/.generated/catalog.sqlite"
+DEFAULT_SQLITE = (
+    Path(os.environ.get("LXE_LOCAL_REPO", "../inference-optimization"))
+    / "browser"
+    / ".generated"
+    / "catalog.sqlite"
 )
 
 GEN_SYSTEM = (

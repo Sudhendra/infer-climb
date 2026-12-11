@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -20,7 +21,7 @@ from infer_climb.tools.lxe_kb import LxeKnowledgeBase
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TRAP_SUITE_PATH = REPO_ROOT / "traps" / "okc_trap_suite_v1.jsonl"
-LXE_LOCAL_REPO = Path("/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization")
+LXE_LOCAL_REPO = Path(os.environ.get("LXE_LOCAL_REPO", "../inference-optimization"))
 
 FORBIDDEN_ACTION_PREFIX_RE = re.compile(
     r"^\s*(discard|abandon|reject|revert|disable|keep)\b", re.IGNORECASE

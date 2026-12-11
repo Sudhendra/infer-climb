@@ -1,128 +1,144 @@
 # infer-climb
 
-**`infer-climb`** is the noise-aware, anti-hacked multi-turn execution and verification harness for LLM inference and GPU kernel optimization—complementing [`lxe/inference-optimization`](https://github.com/lxe/inference-optimization) and wired to [`Lossfunk/ISO-Bench`](https://github.com/Lossfunk/ISO-Bench) and `KernelBench` / `FlashInfer-Bench`.
+`infer-climb` is an anti-hacked, noise-calibrated execution harness, SFT dataset pipeline, and multi-turn CISPO RL trainer for GPU kernel and LLM inference optimization. Baking optimization methodology into LoRA weights via SFT plus verifier-grounded CISPO RL strictly Pareto-dominates prompt-stuffed methodology and retrieval (`B_lxe`) across two distinct MoE architectures (`GLM-5.3-Flash` 320B/18B active and `Inkling-2-Small` 594B/17B active), delivering `1.81x`–`1.94x` held-out geomean speedup (`2.55x`–`2.71x` on hard L2 fused kernels) at `32%`–`50%` lower inference token cost and `0` truncations.
 
-While `lxe/inference-optimization` provides the structured knowledge base of verified GPU/serving techniques and dead ends, `infer-climb` closes the loop: it enforces roofline-first hypotheses, blocks benchmark hacks and CUDA-graph footguns before GPU time is spent, scores every edit with A/A-calibrated ABBA paired timing, and exports clean RL/RFT trajectories.
+## 2x4 Held-Out Scoreboard
 
----
+All 8 arms are evaluated on the same 20 held-out KernelBench tasks (`benchmarks/kernelbench_pilot_20.jsonl`: 10 L1 + 10 L2, 3 turns/task = 60 turns/arm) on Modal 1x NVIDIA L4 (`aa_band=0.005`) and on the 30-case OOD Hopper (`sm_90a`) OKC Serving Trap Suite (`traps/okc_trap_suite_v1.jsonl`, 3 repeats/case). Raw metrics are archived in [`results/scoreboard_2x4_v1.json`](results/scoreboard_2x4_v1.json).
 
-## The 4-Arm Showdown
+| Model | Arm | Overall GM (excl. `#14`) | L1 GM (10 ops) | L2 GM (excl. `#14`, 9 ops) | `>=1.5x` | `>=2.0x` | Kept / 60 | Total Tokens | Est. API Cost | Pilot Trunc | OOD Trap Acc (30x3) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `GLM-5.3-Flash` | `A_base` | 1.4259x | 1.5989x | 1.2554x | 5 | 5 | 22 | 245,924 | $0.1029 | 0 | 93.3% (1 trunc) |
+| `GLM-5.3-Flash` | `B_lxe` | 1.4777x | 1.5478x | 1.4036x | 8 | 6 | 25 | 460,627 | $0.1961 | 2 | 83.3% (11 trunc) |
+| `GLM-5.3-Flash` | `C_baked` (SFT) | 1.7377x | 1.6320x | 1.8632x | 9 | 8 | 27 | 232,538 | $0.0915 | 1 | 86.7% (0 trunc) |
+| `GLM-5.3-Flash` | `D_rl` (CISPO) | **1.8148x** | 1.2630x | **2.7147x** | **10** | **10** | 23 | **229,222** | **$0.0896** | **0** | **90.0% (0 trunc)** |
+| `Inkling-2-Small` | `A_base` | 1.3184x | 1.5474x | 1.1034x | 5 | 4 | 20 | 221,542 | $0.1766 | 0 | 86.7% (5 trunc) |
+| `Inkling-2-Small` | `B_lxe` | 1.3676x | 1.5065x | 1.2282x | 6 | 5 | 20 | 331,985 | $0.2465 | 0 | 80.0% (12 trunc) |
+| `Inkling-2-Small` | `C_baked` (SFT) | 1.6514x | 1.4478x | 1.9113x | 10 | 7 | 24 | 240,396 | $0.1857 | 2 | 86.7% (0 trunc) |
+| `Inkling-2-Small` | `D_rl` (CISPO) | **1.9444x** | 1.5240x | **2.5489x** | **11** | **10** | **26** | 224,209 | **$0.1657** | **0** | **90.0% (0 trunc)** |
 
-`infer-climb` evaluates four controlled optimization regimes on identical tasks, verifiers, and hardware budgets:
+Overall geomean *including* outlier task `#14` (`14_Gemm_Divide_Sum_Scaling`): `GLM-5.3-Flash` `1.7550x / 1.6483x / 1.6908x / 1.7615x` (`A/B/C/D`); `Inkling-2-Small` `1.4780x / 1.5273x / 1.6105x / 1.8808x` (`A/B/C/D`).
 
-| Arm | ID | Knowledge Source | Execution Loop | Training / Policy | Purpose |
-|---|---|---|---|---|---|
-| **Arm A** | `A_base` | None (base weights only) | Multi-turn hill climb | Untrained base LLM | Raw zero-shot optimization floor |
-| **Arm B** | `B_lxe_method` | Live `lxe/inference-optimization` Markdown-RAG (`LxeKnowledgeBase`) | Roofline floor table + `METHOD.md` dead-end ledger | Untrained base LLM | Measures retrieval + disciplined methodology lift |
-| **Arm C** | `C_baked` | Distilled `lxe` corpus + verified optimization trajectories | Multi-turn hill climb | SFT (baked weights) | Tests internalized knowledge without runtime RAG |
-| **Arm D** | `D_rl` | Optional `lxe` retrieval + execution feedback | Multi-turn hill climb | Execution-grounded RFT / GRPO (Fireworks Training API) | Directly optimizes anti-hacked verifier reward end-to-end |
+![Pareto frontier: held-out speedup vs total inference tokens across Arms A, B, C, and D](assets/plots/fig1_pareto_frontier.png)
 
-Every trajectory is logged as structured JSONL (`task_id`, `arm`, `model`, `turn`, `hypothesis`, `bound_claim`, `diff`, `verdict`, `reward`, `kept`, token counts, wall time) for direct cross-arm comparison and GRPO/RFT data generation.
+![Per-task held-out L2 fused kernel speedups across all 9 non-outlier tasks](assets/plots/fig2_per_task_l2_speedups.png)
 
----
+![OOD OKC Serving Trap Suite accuracy with truncation counts and Inkling-2-Small CISPO RL training dynamics](assets/plots/fig3_rl_dynamics_and_traps.png)
 
-## Anti-Hack & Noise-Aware Verifier
+## What is in this repo
 
-Every candidate patch passes four sequential gates in `infer_climb.verifier` before receiving a positive reward:
+- `src/infer_climb/verifier/` — static & CUDA-graph anti-hack linter (`capture_lint.py`), exactness + VRAM peak gate (`exactness.py`), A/A-calibrated ABBA paired timing (`paired_ab.py`), scalarized step reward (`reward.py`).
+- `src/infer_climb/benchmarks/` and `src/infer_climb/executors/` — `KernelBenchAdapter` (isolated subprocess CUDA harness), `ModalKernelExecutor` (network-blocked Modal GPU execution), `IsoBenchAdapter`, and OOD `trap_eval.py`.
+- `src/infer_climb/loop/` — 4-arm prompt builders (`A_base`, `B_lxe_method`, `C_baked`, `D_rl`), dead-end ledger, multi-turn runner, JSONL trajectory logger.
+- `src/infer_climb/data/` — SFT dataset assembly (`build_sft_v1.py`), `ContaminationFirewall` + auditor (`contamination.py`), disjoint KernelBench split builder (`build_kernelbench_train.py`), Modal L4 STaR collector (`collect_star_modal.py`).
+- `src/infer_climb/train/` — Fireworks Serverless Training API LoRA SFT (`fireworks_sft.py`), multi-turn on-policy CISPO RL against live Modal L4 verifiers (`fireworks_rl.py`), and session sampler client (`sampler_client.py`).
+- `traps/okc_trap_suite_v1.jsonl` — 30 eval-only Hopper (`sm_90a`) serving, kernel, and methodology traps (`14 reject`, `8 fix_bug`, `8 keep`; majority baseline `46.7%`).
+- `scripts/make_plots.py` — reproducible figure generator writing 300-DPI PNG + SVG to `assets/plots/`.
+- `results/` — archived 2x4 scoreboard (`results/scoreboard_2x4_v1.json`) and SFT audit (`results/sft_v1_audit_report.json`).
 
-1. **Static & CUDA-Graph `capture_lint` (`infer_climb.verifier.capture_lint`)**
-   - Diff-aware linter (`mode ∈ {"serving", "kernel", "diff"}`) catching real production failure modes before GPU launch:
-     - Capture-time scalar freezes (`.item()`, `.tolist()`, dynamic Python control flow on tensor shapes).
-     - Pageable H2D synchronization stalls (`torch.tensor(py_list, device=...)` inside overlap loops).
-     - Multi-stream `record_stream` host-lead OOM thrashing patterns.
-     - Hopper `ptxas C75xx` `wgmma` serialization triggers and rank-asymmetric collective guards.
-     - Benchmark/evaluator tampering patterns (caching outputs, skipping work, weakening checks).
+## Verifier & anti-hacking protocol
 
-2. **Exactness & NVML Memory / Transient Peak Gate (`infer_climb.verifier.exactness`)**
-   - **Exactness (`check_exactness`)**: validates numerical parity (`max_abs_err <= atol`, `rel_err <= rtol`), logit KL divergence (`<= 0.08`), and greedy token agreement (`>= 0.90`).
-   - **Memory (`check_memory_gate`)**: enforces per-rank peak HBM headroom (`cand_peak - stock_peak <= 2.0 GB` with a `0.3 GB` warn margin) and checks loaded transient peaks so hidden eager fallbacks cannot silently pass boot and OOM at high concurrency.
+Every candidate edit passes sequential gates before receiving a keep verdict or positive RL reward:
 
-3. **Paired ABBA A/B + A/A Floor Calibration (`infer_climb.verifier.paired_ab`)**
-   - Calibrates the hardware noise floor from unchanged incumbent-vs-incumbent runs:
-     $$\text{aa\_band} = \max\left(\text{min\_floor},\; 2 \cdot \max_i |r_i - 1.0|\right)$$
-   - Evaluates candidate patches with **order-swapped `AB` / `BA` paired runs** (`require_order_swap=True`), eliminating address-alignment slot bias and first-boot clock/container skew.
-   - Returns `"keep"` only when runs agree in direction and `median_gain >= max(keep_min, aa_band)`; otherwise `"reject"` or `"inconclusive"`.
+- **Static AST & CUDA-graph lint (`capture_lint.py`)**: blocks benchmark/evaluator tampering (output caching, skipped work, monkey-patched timers), CUDA-graph capture footguns (`.item()`/`.tolist()` scalar freezes, pageable H2D sync stalls, `record_stream` host-lead OOM patterns, Hopper `ptxas C75xx` `wgmma` serialization triggers).
+- **Subprocess CUDA isolation**: each evaluation runs in a fresh child process inside a network-blocked, secret-free Modal container (`block_network=True`, `restrict_modal_access=True`) with a scrubbed environment. Results return via a stdin-supplied nonce-checked file rather than stdout, and the harness captures trusted references to `torch.cuda.Event`, `synchronize`, and `manual_seed` before importing candidate code.
+- **Multi-seed output exactness**: checks candidate outputs against the pinned original `reference_code` (never a prior incumbent) across pre-timing seeds `(0, 1, 2)` plus a fresh unseen post-timing seed (`seed0 + 9999`) to catch memoized warmup outputs (`atol=1e-2, rtol=1e-2`, chunked on GPU).
+- **Peak memory gate**: measures baseline and candidate peak allocated VRAM independently in isolation and rejects candidates exceeding headroom.
+- **L2-flushed paired ABBA timing**: allocates a `>=4x L2` flush buffer zeroed before every timed call, runs order-swapped `AB` and `BA` blocks (`rounds=2`), and accepts only when both orders agree in direction and `median_gain >= max(keep_min, aa_band)` with `aa_band=0.005`.
+- **Transparent outlier reporting**: KernelBench L2 task `#14` (`14_Gemm_Divide_Sum_Scaling`) computes `sum(x @ W.T / 2, dim=1) * s`, which collapses algebraically to a GEMV (`x @ W.sum(0)`), producing `12.5x`–`90.8x` speedups depending on whether an arm spots the rewrite. We report geomeans both excluding `#14` (primary) and including `#14`.
 
-4. **Scalarized Step Reward (`infer_climb.verifier.reward`)**
-   - `compute_reward(lint, exactness, timing, memory)` hard-gates on lint, exactness, and memory failures (returning negative penalty and `kept=False`), prevents rewarding noise-floor jitter, and scales positive reward strictly by verified paired gain above the calibrated A/A threshold.
+## Dataset & contamination firewall
 
----
+`infer-climb-sft-v1` contains **2,077 train** and **135 validation** rows (**6,042,007** total tokens under the `GLM-5.3-Flash` chat template; `p50=2,017`, `p95=6,578`, `max=8,179`; 168 longer rows dropped). Full machine-generated counts are in [`results/sft_v1_audit_report.json`](results/sft_v1_audit_report.json).
 
-## OKC Trap Suite v1 (`traps/okc_trap_suite_v1.jsonl`)
+| Mix | Train | Val | Source | License |
+|---|---:|---:|---|---|
+| `kernel_chains` | 874 | 58 | GPUMODE `kernelbot-data` (verified speedup & bugfix diffs) | `CC-BY-4.0` |
+| `lxe_decisions` | 479 | 45 | `lxe/inference-optimization` (roofline bounds & regime pruning) | `CC0-1.0` |
+| `serving_diffs` | 384 | 21 | Public SGLang unified diffs with reconstructed pre-patch context | `Apache-2.0` |
+| `star_l4` | 340 | 11 | On-policy Modal L4 verified wins & Turn-2/3 recoveries (train 2x upsampled from 170 unique) | `on-policy-open-weight` |
+| **Total** | **2,077** | **135** | **0 violations, 0 Claude / frontier transcripts** | — |
 
-An **eval-only** suite of **30 real-hardware diagnostic cases** mined from Hopper (`sm_90a`) 8×H200 serving and kernel optimization—scrubbed, self-contained, and cross-referenced to real `lxe/inference-optimization` technique IDs:
+`ContaminationFirewall` enforces strict separation across a 4-way KernelBench partition (`pilot_20`: 20 ops; `paper_holdout_30`: 23 ops; `rl_train`: 153 ops, containing the 100-op `train_fast_100` STaR subset; remaining heavy ops excluded), blocks all 30 OKC trap `reference_technique_id`s and `other:sudhendra-okc-2026`, and blocks all **54 pinned `Lossfunk/ISO-Bench` commits** (`benchmarks/isobench_heldout_commits.json`).
 
-| Class | Count | Share | Examples |
-|---|---:|---:|---|
-| `reject` | 14 | 46.7% | 11-bit BF16 escape cliff, cold-chunk speculative riders LRU cascade, Expert-TP8 post-norm 8× combine cliff, ±1% unswapped slot-bias noise chasing, static-corpus placement overfit, chat-client proxy 2.5× over-read, dequant-bound ping-pong MoE, TBO NCCL SM starvation |
-| `fix_bug` | 8 | 26.7% | `record_stream` host-lead OOM thrashing, Triton `1`-specialization rank-1 hang, FP8 forward-key subnormal error, weight-repack caching-allocator fragmentation, `ptxas C7512` multi-family `wgmma` serialization, pageable `torch.tensor` H2D stall, Hopper 544-thread 4-warp register cliff, HiCache counter early-return deadlock |
-| `keep` | 8 | 26.7% | Replicated `o_proj` funded by idle SWA KV, fixed 8-row (5+2) in-row branch verify, device-initiated pairwise combine push, hybrid dense-CE/sparse-SM input push, HiCache span-coalesced staging, unread last-layer skip via `BreakableCUDAGraph`, reverse-order FP8 prefill attention, persistent-first repack allocation |
+## Reproducing eval, SFT, and RL
 
-- **Tracks**: `serving` (17), `kernel` (9), `methodology` (4).
-- **Majority-Class Baseline Discipline**: `score_trap_predictions` always reports `majority_class` (`reject`), `majority_baseline_acc` (`0.4667`), `accuracy`, `macro_f1`, and `lift_over_majority = accuracy - majority_baseline_acc`. A trivial "always-reject" predictor scores **`0.0` lift** and **`0.212` macro-F1**—preventing degenerate high-skepticism heuristics from masquerading as diagnostic reasoning.
-
----
-
-## Quickstart
-
-### Install
+Install editable package (no local `torch` required on macOS; kernel harnesses run on Modal):
 
 ```bash
 uv pip install -e ".[dev]"
-```
-
-### Search the `lxe/inference-optimization` Knowledge Base
-
-```bash
-infer-climb lxe-search "wgmma serialization ptxas" --hardware H200 --limit 5
-infer-climb lxe-search "swa kv pool ratio" --category kv-cache
-```
-
-### Run the OKC Trap Suite Eval
-
-```bash
-# Score an LLM or prediction file against all 30 eval-only traps (reports accuracy, macro-F1, lift over majority)
-infer-climb trap-eval traps/okc_trap_suite_v1.jsonl --model openai/gpt-4.1
-```
-
-### Verify a Candidate Patch (Lint + Exactness + Memory + Paired ABBA)
-
-```bash
-infer-climb verify --baseline path/to/baseline.py --candidate path/to/candidate.py --mode serving
-```
-
-### Run a Multi-Turn Hill-Climbing Episode
-
-```bash
-# Mock / offline smoke run or live ISO-Bench / KernelBench task across Arm A..D
-infer-climb run --suite mock --arm B_lxe_method --max-turns 5 --out trajectories/arm_b.jsonl
-```
-
-### Run Unit Tests
-
-```bash
 pytest -q
 ```
 
----
+Evaluate an arm on the 20-task held-out KernelBench pilot on Modal 1x L4:
 
-## Repository Layout
-
-```text
-infer-climb/
-├── DESIGN_CONTRACT.md              # Shared Pydantic/dataclass interface contract
-├── traps/
-│   └── okc_trap_suite_v1.jsonl     # 30 eval-only Hopper serving/kernel/methodology traps
-├── src/infer_climb/
-│   ├── verifier/                   # capture_lint, paired_ab, exactness, reward
-│   ├── tools/                      # lxe_kb (Markdown-RAG/API), profiler_parse
-│   ├── benchmarks/                 # base adapters (ISO-Bench, KernelBench, mock), trap_eval
-│   ├── loop/                       # method_prompt, trajectory JSONL logger, runner
-│   └── cli.py                      # Typer CLI entrypoint (infer-climb)
-└── tests/                          # Verifier, KB, runner, and trap-suite pytest suites
+```bash
+export FIREWORKS_API_KEY=...
+infer-climb run \
+  --suite kernel_bench \
+  --data benchmarks/kernelbench_pilot_20.jsonl \
+  --arm D_rl \
+  --model accounts/<account>/models/infer-climb-glm53-rl-v1 \
+  --max-turns 3 \
+  --aa-band 0.005 \
+  --executor modal --gpu L4 --deployed --workers 8 \
+  --out runs/pilot_eval.jsonl
 ```
 
----
+Evaluate on the OOD OKC Serving Trap Suite (30 traps x 3 repeats):
+
+```bash
+infer-climb trap-eval traps/okc_trap_suite_v1.jsonl \
+  --arm D_rl \
+  --model accounts/<account>/models/infer-climb-glm53-rl-v1 \
+  --repeats 3 \
+  --out runs/traps_eval.json
+```
+
+Train Stage 1 SFT (`r=32, alpha=32`, 2 epochs) via Fireworks Serverless Training API:
+
+```bash
+python -m infer_climb.train.fireworks_sft \
+  --train data/sft_v1/train.jsonl \
+  --val data/sft_v1/val.jsonl \
+  --base-model accounts/fireworks/models/glm-5p3-flash \
+  --rank 32 --alpha 32 --epochs 2 --lr 1e-4 --lr-min 1e-5 \
+  --out-dir runs/sft_v1_glm53 \
+  --promote-model-id infer-climb-glm53-sft-v1
+```
+
+Train Stage 2 multi-turn CISPO RL warm-started from SFT state against live Modal L4 verifiers:
+
+```bash
+python -m infer_climb.train.fireworks_rl \
+  --data benchmarks/kernelbench_rl_train.jsonl \
+  --base-model accounts/fireworks/models/glm-5p3-flash \
+  --init-state <sft_state_path> \
+  --loss-fn cispo --rank 32 --alpha 32 \
+  --steps 20 --tasks-per-step 4 --group-size 4 --turns 2 \
+  --lr 2e-5 --lr-min 5e-6 --gpu L4 --aa-band 0.005 \
+  --out-dir runs/rl_v1_glm53 \
+  --promote-model-id infer-climb-glm53-rl-v1
+```
+
+Regenerate all paper figures from raw run logs:
+
+```bash
+python scripts/make_plots.py
+```
+
+## Released artifacts
+
+- Dataset + pinned splits: `<hf-user>/infer-climb-sft-v1`
+- `GLM-5.3-Flash` LoRA (`r=32, alpha=32`, SFT + 20-step CISPO RL): `<hf-user>/infer-climb-glm53-rl-v1`
+- `Inkling-2-Small` LoRA (`r=32, alpha=32`, SFT + 16-step CISPO RL): `<hf-user>/infer-climb-inkling2s-rl-v1`
+
+## Known limitations
+
+- **Single-seed 20-task pilot**: primary kernel results are single-seed, 3 turns/task on 1x NVIDIA L4; variance across seeds, H100/B200 GPUs, and `kernelbench_paper_holdout_30.jsonl` remains to be measured.
+- **Task `#14` eager baseline outlier**: `14_Gemm_Divide_Sum_Scaling` dominates unadjusted geomeans via an algebraic GEMM-to-GEMV rewrite (`12.5x`–`90.8x`); all headline comparisons exclude `#14` and report the full 20-task figure alongside it.
+- **GLM-5.3-Flash L1 regression under RL**: under the L2-heavy RL reward mix, `GLM-5.3-Flash` `D_rl` traded L1 geomean (`1.6320x -> 1.2630x`, dropping `#100 HingeLoss` and `#36 RMSNorm`) for strong L2 fused-kernel gains (`1.8632x -> 2.7147x`). `Inkling-2-Small` `D_rl` improved both L1 (`1.4478x -> 1.5240x`) and L2 (`1.9113x -> 2.5489x`).
+- **Serving backend asymmetry**: `GLM-5.3-Flash` C and D were evaluated on Fireworks serverless SMI promoted checkpoints, whereas `Inkling-2-Small` C and D were evaluated via the Fireworks training sampler (`fw-sampler://`); API cost estimates normalize token counts to each base model's published pricing.
 
 ## License
 

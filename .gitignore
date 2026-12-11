@@ -4,8 +4,10 @@ __pycache__/
 .venv/
 dist/
 *.egg-info/
+.DS_Store
 /runs/
 /data/
+/release/
 
 env
 .env

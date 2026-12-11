@@ -1,0 +1,77 @@
+{
+  "train": {
+    "path": "data/sft_v1/train.jsonl",
+    "total_rows": 2077,
+    "violations_count": 0,
+    "violations_sample": [],
+    "duplicate_rows": 170,
+    "by_mix": {
+      "kernel_chains": 874,
+      "lxe_decisions": 479,
+      "serving_diffs": 384,
+      "star_l4": 340
+    },
+    "by_source": {
+      "gpumode_kernelbot:linalg": 168,
+      "lxe_cc0:bound_and_plan": 360,
+      "gpumode_kernelbot:amd_1_1m": 300,
+      "muse_spark:serving": 384,
+      "gpumode_kernelbot:pmpp_v2": 187,
+      "modal_l4_star:glm-5p3-flash": 340,
+      "gpumode_kernelbot:nvidia_nvfp4": 187,
+      "gpumode_kernelbot:trimul": 18,
+      "lxe_cc0:regime_keep": 31,
+      "lxe_cc0:regime_reject": 88,
+      "gpumode_kernelbot:helion_b200": 14
+    },
+    "by_license": {
+      "CC-BY-4.0": 874,
+      "CC0-1.0": 479,
+      "Apache-2.0": 384,
+      "on-policy-open-weight": 340
+    },
+    "assistant_chars_p50": 3158,
+    "assistant_chars_p95": 10135,
+    "reasoning_chars_p50": 1078,
+    "reasoning_chars_p95": 3207
+  },
+  "val": {
+    "path": "data/sft_v1/val.jsonl",
+    "total_rows": 135,
+    "violations_count": 0,
+    "violations_sample": [],
+    "duplicate_rows": 0,
+    "by_mix": {
+      "star_l4": 11,
+      "kernel_chains": 58,
+      "lxe_decisions": 45,
+      "serving_diffs": 21
+    },
+    "by_source": {
+      "modal_l4_star:glm-5p3-flash": 11,
+      "gpumode_kernelbot:nvidia_nvfp4": 46,
+      "lxe_cc0:regime_reject": 21,
+      "lxe_cc0:bound_and_plan": 23,
+      "muse_spark:serving": 21,
+      "gpumode_kernelbot:pmpp_v2": 12,
+      "lxe_cc0:regime_keep": 1
+    },
+    "by_license": {
+      "on-policy-open-weight": 11,
+      "CC-BY-4.0": 58,
+      "CC0-1.0": 45,
+      "Apache-2.0": 21
+    },
+    "assistant_chars_p50": 2345,
+    "assistant_chars_p95": 8191,
+    "reasoning_chars_p50": 1080,
+    "reasoning_chars_p95": 1319
+  },
+  "dropped": {
+    "too_long": 168
+  },
+  "total_tokens": 6042007,
+  "tokens_p50": 2017,
+  "tokens_p95": 6578,
+  "tokens_max": 8179
+}

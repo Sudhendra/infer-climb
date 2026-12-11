@@ -48,7 +48,7 @@ from infer_climb.tools.lxe_kb import LxeKnowledgeBase
 FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
 DEFAULT_MODEL = "accounts/fireworks/models/glm-5p3-flash"
 DEFAULT_TRAIN_DATA = REPO_ROOT / "benchmarks" / "kernelbench_train_fast_100.jsonl"
-DEFAULT_LXE_REPO = Path("/Users/sudhendrakambhamettu/.gemini/antigravity/scratch/inference-optimization")
+DEFAULT_LXE_REPO = Path(os.environ.get("LXE_LOCAL_REPO", "../inference-optimization"))
 
 
 def _load_completed_keys(out_path: Path, max_turns: int) -> set[tuple[str, int]]:
