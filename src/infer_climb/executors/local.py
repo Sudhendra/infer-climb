@@ -34,6 +34,7 @@ SAFE_ENV_KEYS = (
 )
 _SECRET_RE = re.compile(r"fw_[A-Za-z0-9]{8,}|sk-[A-Za-z0-9_-]{8,}|hf_[A-Za-z0-9]{8,}")
 _SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 class KernelExecutor(Protocol):
@@ -94,7 +95,15 @@ def run_harness_job(
         except (OSError, ValueError):
             result = None
     if not isinstance(result, dict) or result.get("nonce") != nonce:
-        detail = redact_secrets((res.stderr or res.stdout or "")[-800:])
+        raw_out = res.stderr if (res.stderr or "").strip() else (res.stdout or "")
+        raw = _ANSI_RE.sub("", raw_out)
+        non_empty = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        last_line = non_empty[-1] if non_empty else ""
+        if last_line:
+            detail = f"{last_line} | tail: {raw[-600:]}"
+        else:
+            detail = raw[-800:]
+        detail = redact_secrets(detail)
         raise RuntimeError(f"timing harness failed (exit {res.returncode}): {detail}")
     if not keep_nonce:
         del result["nonce"]

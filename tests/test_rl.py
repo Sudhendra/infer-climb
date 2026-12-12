@@ -17,6 +17,7 @@ import pytest
 from infer_climb.benchmarks.base import TaskSpec
 from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter
 from infer_climb.data.contamination import DEFAULT_PILOT_PATH, REPO_ROOT
+from infer_climb.tools.lxe_kb import TechniqueHit
 from infer_climb.train.fireworks_rl import (
     DEFAULT_HOLDOUT_PATH,
     DEFAULT_RL_DATA_PATH,
@@ -30,17 +31,25 @@ from infer_climb.train.fireworks_rl import (
     REWARD_SLOWER,
     REWARD_TRUNCATED,
     REWARD_TURN2_RECOVERY_BONUS,
+    SftReplayPool,
     TrajectoryRollout,
     TurnOutcomeInput,
     TurnRollout,
+    _compact_reason,
     assert_tasks_uncontaminated,
+    assign_mixed_kb_arms,
     build_arg_parser,
     build_rl_datum,
+    build_turn_rl_datums,
     compute_group_advantages,
     compute_hierarchical_turn_reward,
     compute_turn_group_advantages,
     compute_turn_returns,
+    filter_tasks_by_levels,
     is_candidate_harness_crash,
+    load_sft_replay_datums,
+    maybe_run_sft_replay_step,
+    parse_levels_arg,
     rl_cosine_lr,
     run_wave_rollouts,
     sample_stratified_task_batch,
@@ -840,3 +849,472 @@ def test_rl_cli_v2_flags_and_defaults() -> None:
     assert args_v2.save_state_every == 10
     assert args_v2.step_offset == 12
     assert args_v2.stratify_levels is False
+
+
+# --------------------------------------------------------------------------- RL v3 unit tests
+
+
+def test_compact_reason_preserves_head_and_tail() -> None:
+    short = "timing harness failed (exit 1): SyntaxError: invalid syntax"
+    assert _compact_reason(short, limit=320) == short
+
+    head_marker = "timing harness failed (exit 1): triton.compiler.errors.CompilationError: bad_op"
+    middle = " middle_frame " * 60
+    tail_marker = "FINAL_TRACEBACK_LINE: RuntimeError: illegal memory access"
+    long_reason = f"{head_marker} | tail:{middle}{tail_marker}"
+
+    compact_dead = _compact_reason(long_reason, limit=320)
+    assert len(compact_dead) <= 320
+    assert compact_dead.startswith(head_marker)
+    assert compact_dead.endswith(tail_marker)
+    assert " ... " in compact_dead
+
+    compact_hist = _compact_reason(long_reason, limit=550)
+    assert len(compact_hist) <= 550
+    assert compact_hist.startswith(head_marker)
+    assert compact_hist.endswith(tail_marker)
+
+    # Small limit edge case
+    tiny = _compact_reason("A" * 50 + "MIDDLE" * 20 + "Z" * 50, limit=40)
+    assert len(tiny) <= 40
+    assert tiny.startswith("A") and tiny.endswith("Z")
+
+
+def test_levels_filter_and_50_50_stratification() -> None:
+    def _mk_task(tid: str, level: int) -> TaskSpec:
+        return TaskSpec(
+            task_id=tid,
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="test",
+            baseline_code="class Model: pass\n",
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": level},
+        )
+
+    assert parse_levels_arg(None) is None
+    assert parse_levels_arg("1,2") == {1, 2}
+    assert parse_levels_arg(" 1 , 3 ") == {1, 3}
+    with pytest.raises(ValueError, match="Invalid level"):
+        parse_levels_arg("1,abc")
+
+    all_tasks = (
+        [_mk_task(f"l1-{i}", 1) for i in range(6)]
+        + [_mk_task(f"l2-{i}", 2) for i in range(6)]
+        + [_mk_task(f"l3-{i}", 3) for i in range(6)]
+    )
+
+    # Filter to --levels 1,2 -> zero L3 tasks
+    l12 = filter_tasks_by_levels(all_tasks, "1,2")
+    assert len(l12) == 12
+    assert {t.metadata["level"] for t in l12} == {1, 2}
+
+    rng = random.Random(7)
+    pools: dict[str, list[TaskSpec]] = {}
+    for _ in range(8):
+        batch = sample_stratified_task_batch(l12, 4, rng, pools)
+        assert len(batch) == 4
+        assert len({t.task_id for t in batch}) == 4
+        assert sum(1 for t in batch if t.metadata["level"] == 1) == 2
+        assert sum(1 for t in batch if t.metadata["level"] == 2) == 2
+
+    # Filter to --levels 2,3 -> balanced 2 L2 + 2 L3 even without L1
+    l23 = filter_tasks_by_levels(all_tasks, "2,3")
+    pools_23: dict[str, list[TaskSpec]] = {}
+    for _ in range(6):
+        batch_23 = sample_stratified_task_batch(l23, 4, random.Random(11), pools_23)
+        assert sum(1 for t in batch_23 if t.metadata["level"] == 2) == 2
+        assert sum(1 for t in batch_23 if t.metadata["level"] == 3) == 2
+
+    with pytest.raises(ValueError, match="No tasks matched"):
+        filter_tasks_by_levels(all_tasks, "99")
+
+    # Verify against real RL training dataset
+    real_tasks = KernelBenchAdapter(jsonl_path=DEFAULT_RL_DATA_PATH).list_tasks()
+    real_l12 = filter_tasks_by_levels(real_tasks, "1,2")
+    assert len(real_l12) > 0
+    assert {int(t.metadata["level"]) for t in real_l12} == {1, 2}
+
+
+def test_sft_anchor_replay_encoding_and_trigger_schedule(tmp_path: Path) -> None:
+    sft_file = tmp_path / "sft_mini.jsonl"
+    rows = [
+        {
+            "id": f"ex-{i}",
+            "messages": [
+                {"role": "system", "content": "You are a kernel engineer."},
+                {"role": "user", "content": f"Optimize kernel #{i}"},
+                {"role": "assistant", "content": f"<hypothesis>opt {i}</hypothesis><code>x+{i}</code>"},
+            ],
+        }
+        for i in range(6)
+    ]
+    sft_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    # Minimal prefix-preserving tokenizer + chat template matching fireworks_sft.encode_sft_record
+    class _PrefixTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> Any:
+            return SimpleNamespace(ids=[ord(c) for c in text])
+
+    class _PrefixTmpl:
+        def render(self, messages: list[dict[str, str]], add_generation_prompt: bool = False, **_kw: Any) -> str:
+            parts = [f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages]
+            if add_generation_prompt:
+                parts.append("<assistant>")
+            return "".join(parts)
+
+    eos_id = 9999
+    datums = load_sft_replay_datums(sft_file, _PrefixTok(), _PrefixTmpl(), eos_id=eos_id, max_seq_tokens=2048)
+    assert len(datums) == 6
+    for d in datums:
+        targets = d.loss_fn_inputs["target_tokens"].to_numpy()
+        weights = d.loss_fn_inputs["weights"].to_numpy()
+        assert targets.dtype == np.int64
+        assert weights.dtype == np.float32
+        assert int(targets[-1]) == eos_id
+        assert float(weights[0]) == 0.0
+        assert float(weights[-1]) == 1.0
+        assert int(np.sum(weights > 0.0)) > 0
+
+    # Pool cycles cleanly without replacement across epochs
+    pool = SftReplayPool(datums, seed=13)
+    b1 = pool.sample_batch(4)
+    b2 = pool.sample_batch(4)
+    assert len(b1) == 4 and len(b2) == 4
+    first_six_ids = {id(d) for d in (b1 + b2[:2])}
+    assert len(first_six_ids) == 6
+
+    # Fake trainer tracking forward_backward & optim_step calls
+    class _Future:
+        def __init__(self, val: Any) -> None:
+            self._val = val
+
+        def result(self, timeout: float | None = None) -> Any:
+            return self._val
+
+    class _FakeTrainer:
+        def __init__(self) -> None:
+            self.fb_calls: list[tuple[int, str]] = []
+            self.opt_lrs: list[float] = []
+
+        def forward_backward(self, batch: list[Any], loss_fn: str) -> _Future:
+            self.fb_calls.append((len(batch), loss_fn))
+            return _Future(SimpleNamespace(metrics={"loss:sum": 12.5, "response_tokens": 10.0}))
+
+        def optim_step(self, adam_params: Any) -> _Future:
+            self.opt_lrs.append(float(adam_params.learning_rate))
+            return _Future(SimpleNamespace(metrics={}))
+
+    trainer = _FakeTrainer()
+    triggered_steps: list[int] = []
+    for step in range(1, 8):
+        info = maybe_run_sft_replay_step(
+            trainer=trainer,
+            step=step,
+            lr_cur=2e-5,
+            replay_pool=pool,
+            replay_every=3,
+            replay_batch=4,
+            replay_lr_scale=0.25,
+        )
+        if info is not None:
+            triggered_steps.append(step)
+            assert info["sft_replay_loss"] == pytest.approx(1.25)
+            assert info["sft_replay_lr"] == pytest.approx(5e-6)
+            assert info["sft_replay_datums"] == 4
+
+    assert triggered_steps == [3, 6]
+    assert trainer.fb_calls == [(4, "cross_entropy"), (4, "cross_entropy")]
+    assert trainer.opt_lrs == pytest.approx([5e-6, 5e-6])
+
+
+def test_mixed_kb_rollouts_balance_search_followup_and_datums() -> None:
+    baseline_code = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class Model(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return x + 1\n"
+    )
+    cand_code = (
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "class ModelNew(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        return torch.add(x, 1)\n"
+    )
+
+    tasks = [
+        TaskSpec(
+            task_id="l1-a",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="L1 A",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 1},
+        ),
+        TaskSpec(
+            task_id="l1-b",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="L1 B",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 1},
+        ),
+        TaskSpec(
+            task_id="l2-a",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="L2 A",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 2},
+        ),
+        TaskSpec(
+            task_id="l2-b",
+            suite="kernel_bench",
+            engine="cuda/triton",
+            description="L2 B",
+            baseline_code=baseline_code,
+            hardware="1x L4",
+            higher_is_better=False,
+            metadata={"level": 2},
+        ),
+    ]
+
+    # 1. Balanced level-aware arm assignment for mixed_kb_prob=0.5 (1 L1 + 1 L2)
+    assigned = assign_mixed_kb_arms(tasks, base_arm="D_rl", mixed_kb_prob=0.5, rng=random.Random(99))
+    assert assigned.count("B_lxe_method") == 2
+    assert assigned.count("D_rl") == 2
+    l1_kb = sum(1 for t, a in zip(tasks, assigned, strict=True) if t.metadata["level"] == 1 and a == "B_lxe_method")
+    l2_kb = sum(1 for t, a in zip(tasks, assigned, strict=True) if t.metadata["level"] == 2 and a == "B_lxe_method")
+    assert l1_kb == 1 and l2_kb == 1
+
+    # 2. Full wave rollout with mixed_kb_prob=0.5, mock KB (including hardware fallback + network error resilience)
+    class _MockKB:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None, int]] = []
+
+        def search(self, query: str, hardware: str | None = None, limit: int = 3) -> list[TechniqueHit]:
+            self.calls.append((query, hardware, limit))
+            if "network_boom" in query:
+                raise ConnectionError("simulated transient KB outage")
+            # Return 0 hits for hardware="L4" on "fallback" query to verify unfiltered fallback
+            if "fallback" in query and hardware is not None:
+                return []
+            return [
+                TechniqueHit(
+                    id="triton-vectorized-add",
+                    name="Vectorized Triton Elementwise Load/Store",
+                    category="kernels",
+                    summary="Use float4 vectorized loads and fuse elementwise ops.",
+                    hardware=["L4"],
+                    source="mock",
+                )
+            ]
+
+    mock_kb = _MockKB()
+
+    class _FullTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> Any:
+            return SimpleNamespace(ids=[ord(c) for c in text])
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            return "".join(chr(i) for i in ids)
+
+    class _FullTmpl:
+        def render(self, messages: list[dict[str, str]], add_generation_prompt: bool = True, **_kw: Any) -> str:
+            return "\n---\n".join(f"[{m['role']}]\n{m['content']}" for m in messages)
+
+    seen_prompts: list[str] = []
+    prompt_lock = threading.Lock()
+    events: list[str] = []
+
+    def _fake_sample_fn(
+        _client: Any,
+        prompt_ids: list[int],
+        *,
+        seed: int,
+        **_kwargs: Any,
+    ) -> tuple[list[int], list[float], str]:
+        prompt_text = "".join(chr(i) for i in prompt_ids)
+        with prompt_lock:
+            seen_prompts.append(prompt_text)
+            events.append("sample")
+
+        is_followup = "## Knowledge base hits" in prompt_text
+        has_kb_tool = "<kb_query>" in prompt_text
+
+        if is_followup:
+            # Verify Wave-1b receives assistant KB search message + KB hits + commit-now note
+            assert "[assistant]" in prompt_text
+            assert "Commit a candidate now" in prompt_text
+            # Group idx 1 (odd seed % 2 == 1 -> wait: followup seed is base + t*100 + g + 1009 + 503):
+            # Test KB loop cap: if prompt contains "loop_cap_test", emit another <kb_search> (must become parse_error!)
+            if "loop_cap_test" in prompt_text:
+                reply = "<kb_search>second illegal search</kb_search>"
+            else:
+                reply = (
+                    "<hypothesis>apply KB vectorized add</hypothesis>\n"
+                    "<bound>memory bound 1.3x</bound>\n"
+                    f"<code>\n{cand_code}</code>"
+                )
+        elif has_kb_tool:
+            # Determine group_idx from deterministic seed: seed = base_seed + t_idx*100 + g_idx + 1009
+            g_idx = (seed - 1009) % 100
+            if g_idx == 0:
+                reply = "<kb_search>triton fallback vectorized add</kb_search>"
+            else:
+                reply = "<kb_query>loop_cap_test network_boom</kb_query>"
+        else:
+            reply = (
+                "<hypothesis>bare fused add</hypothesis>\n"
+                "<bound>memory bound 1.2x</bound>\n"
+                f"<code>\n{cand_code}</code>"
+            )
+
+        comp_ids = [ord(c) for c in reply]
+        return comp_ids, [-0.15] * len(comp_ids), "stop"
+
+    class _FakeAdapter:
+        def evaluate(self, task: TaskSpec, candidate_code: str, aa_band: float = 0.005) -> StepVerdict:
+            with prompt_lock:
+                events.append("gpu")
+            return StepVerdict(
+                kept=True,
+                reward=0.5,
+                lint=LintReport(passed=True),
+                exactness=ExactnessResult(passed=True, max_abs_err=0.0, rel_err=0.0, reason="ok"),
+                timing=KeepDecision(
+                    verdict="keep",
+                    threshold=aa_band,
+                    aa_band=aa_band,
+                    run_gains=[0.5, 0.5],
+                    median_gain=0.5,
+                    reason="verified speedup",
+                ),
+            )
+
+    trajs_by_task = run_wave_rollouts(
+        tasks=tasks,
+        group_size=2,
+        sampling_client=None,
+        adapter=_FakeAdapter(),
+        tok=_FullTok(),
+        tmpl=_FullTmpl(),
+        stop_strings=[],
+        starts_in_think=False,
+        template_kwargs={},
+        family="glm",
+        arm="D_rl",
+        turns=1,
+        aa_band=0.005,
+        max_tokens=512,
+        temperature=0.8,
+        top_p=0.95,
+        reasoning_effort="low",
+        sample_timeout_s=30.0,
+        base_seed=70000,
+        sample_workers=4,
+        modal_workers=4,
+        sample_fn=_fake_sample_fn,
+        kb=mock_kb,
+        mixed_kb_prob=0.5,
+        kb_hardware="L4",
+        kb_limit=3,
+    )
+
+    # Half tasks bare D_rl, half tasks B_lxe_method (+KB), balanced 1 L1 + 1 L2
+    kb_task_ids = [tid for tid, group in trajs_by_task.items() if group[0].arm == "B_lxe_method"]
+    bare_task_ids = [tid for tid, group in trajs_by_task.items() if group[0].arm == "D_rl"]
+    assert len(kb_task_ids) == 2
+    assert len(bare_task_ids) == 2
+    assert sum(1 for tid in kb_task_ids if tid.startswith("l1-")) == 1
+    assert sum(1 for tid in kb_task_ids if tid.startswith("l2-")) == 1
+
+    # Strict wave barrier: ALL samples (Wave 1a + Wave 1b) finish BEFORE any GPU eval
+    last_sample_idx = max(idx for idx, e in enumerate(events) if e == "sample")
+    first_gpu_idx = min(idx for idx, e in enumerate(events) if e == "gpu")
+    assert last_sample_idx < first_gpu_idx
+
+    # Mock KB was called with hardware="L4" AND fell back to hardware=None on 0-hit fallback query
+    assert ("triton fallback vectorized add", "L4", 3) in mock_kb.calls
+    assert ("triton fallback vectorized add", None, 3) in mock_kb.calls
+
+    # Check KB-enabled trajectories: g0 queried KB + emitted valid code; g1 hit network error + 2nd search cap
+    for tid in kb_task_ids:
+        g0, g1 = trajs_by_task[tid]
+        assert g0.valid and g1.valid
+        tr0 = g0.turns[0]
+        assert tr0.arm == "B_lxe_method"
+        assert tr0.category == "keep"
+        assert tr0.kb_query == "triton fallback vectorized add"
+        assert tr0.kb_hit_ids == ["triton-vectorized-add"]
+        assert tr0.kb_prompt_ids and tr0.kb_comp_ids and tr0.kb_comp_logprobs
+
+        # build_turn_rl_datums produces BOTH KB-search datum AND follow-up code datum!
+        datums_0, toks_0 = build_turn_rl_datums(tr0, advantage=1.25, max_seq_tokens=32768)
+        assert len(datums_0) == 2
+        assert toks_0 == len(tr0.kb_comp_ids) + len(tr0.comp_ids)
+        for d in datums_0:
+            adv_arr = d.loss_fn_inputs["advantages"].to_numpy()
+            assert float(adv_arr[-1]) == pytest.approx(1.25)
+
+        # g1 had KB network error (didn't crash!) AND emitted a 2nd <kb_search> in Wave 1b -> capped as parse_error
+        tr1 = g1.turns[0]
+        assert tr1.category == "parse_error"
+        assert tr1.kb_hit_ids == []
+
+    # Check bare trajectories: no KB tool, 1 datum per turn
+    for tid in bare_task_ids:
+        g0, g1 = trajs_by_task[tid]
+        assert g0.turns[0].arm == "D_rl"
+        assert g0.turns[0].kb_query is None
+        assert g0.turns[0].kb_comp_ids is None
+        datums_bare, toks_bare = build_turn_rl_datums(g0.turns[0], advantage=0.75, max_seq_tokens=32768)
+        assert len(datums_bare) == 1
+        assert toks_bare == len(g0.turns[0].comp_ids)
+
+
+def test_rl_cli_v3_flags_and_defaults() -> None:
+    parser = build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.levels is None
+    assert defaults.sft_replay_data is None
+    assert defaults.sft_replay_every == 0
+    assert defaults.sft_replay_batch == 8
+    assert defaults.sft_replay_lr_scale == pytest.approx(0.25)
+    assert defaults.mixed_kb_prob == pytest.approx(0.0)
+    assert defaults.lxe_repo is None
+
+    parsed = parser.parse_args(
+        [
+            "--levels",
+            "1,2",
+            "--sft-replay-data",
+            "data/sft_v1/train.jsonl",
+            "--sft-replay-every",
+            "3",
+            "--sft-replay-batch",
+            "8",
+            "--sft-replay-lr-scale",
+            "0.25",
+            "--mixed-kb-prob",
+            "0.5",
+            "--lxe-repo",
+            "/tmp/lxe",
+        ]
+    )
+    assert parsed.levels == "1,2"
+    assert parsed.sft_replay_data == Path("data/sft_v1/train.jsonl")
+    assert parsed.sft_replay_every == 3
+    assert parsed.sft_replay_batch == 8
+    assert parsed.sft_replay_lr_scale == pytest.approx(0.25)
+    assert parsed.mixed_kb_prob == pytest.approx(0.5)
+    assert parsed.lxe_repo == "/tmp/lxe"

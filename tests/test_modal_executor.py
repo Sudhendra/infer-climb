@@ -443,3 +443,40 @@ def test_modal_executor_nonce_and_calibrate_aa_mocked() -> None:
     ex._fn = _FakeFn(bad_nonce=True)
     with pytest.raises(RuntimeError, match="nonce"):
         ex("h", "b", "c", "expected_nonce", 30.0, ref_src="b")
+
+
+def test_run_harness_job_surfaces_exception_headline_first_and_redacts(tmp_path: Path) -> None:
+    """Traceback headline (SyntaxError / CompilationError) is placed at start of RuntimeError, ANSI-stripped and redacted."""
+    # Case 1: Long noisy traceback ending in triton CompilationError with ANSI codes + secret token
+    noisy_script = tmp_path / "fail_compile.py"
+    noisy_script.write_text(
+        "import sys\n"
+        "for i in range(40):\n"
+        "    sys.stderr.write(f'  File \"/tmp/cand.py\", line {i}, in kernel_fn\\n    x = tl.load(ptr + {i})\\n')\n"
+        "sys.stderr.write('\\x1b[31mtriton.compiler.errors.CompilationError: at 12:4: unsupported op fw_secret1234567890\\x1b[0m\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        run_harness_subprocess(noisy_script, timeout=15)
+    msg = str(exc_info.value)
+    assert msg.startswith(
+        "timing harness failed (exit 1): triton.compiler.errors.CompilationError: at 12:4: unsupported op <redacted> | tail: "
+    )
+    assert "\x1b[" not in msg
+    assert "fw_secret1234567890" not in msg
+    # Even if downstream slices [:240], the exact exception type & message remain intact at the front!
+    assert "triton.compiler.errors.CompilationError: at 12:4: unsupported op" in msg[:240]
+
+    # Case 2: SyntaxError written to stderr
+    syntax_script = tmp_path / "fail_syntax.py"
+    syntax_script.write_text(
+        "import sys\n"
+        "sys.stderr.write('  File \"cand.py\", line 7\\n    def bad(:\\n            ^\\nSyntaxError: invalid syntax\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError) as syn_info:
+        run_harness_subprocess(syntax_script, timeout=15)
+    syn_msg = str(syn_info.value)
+    assert syn_msg.startswith("timing harness failed (exit 1): SyntaxError: invalid syntax | tail: ")

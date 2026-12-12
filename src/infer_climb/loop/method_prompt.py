@@ -298,7 +298,7 @@ def _salvage_fenced_code(text: str) -> str | None:
 
 def _salvage_hypothesis(text: str, bound: str) -> str:
     """Extract a short hypothesis label when runnable code/patch was given without ``<hypothesis>``."""
-    head = re.split(r"<(?:bound|code|patch|kb_query)>", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    head = re.split(r"<(?:bound|code|patch|kb_query|kb_search)>", text, maxsplit=1, flags=re.IGNORECASE)[0]
     for line in head.splitlines():
         cleaned = line.strip(" #*-:")
         if cleaned and not cleaned.startswith("<"):
@@ -342,14 +342,14 @@ def parse_llm_response(text: str, require_bound: bool = True) -> ParsedProposal:
         proposal = ParsedProposal(
             hypothesis=(_clean_str(data.get("hypothesis")) or "").strip(),
             bound=(_clean_str(data.get("bound")) or "").strip(),
-            kb_query=(_clean_str(data.get("kb_query")) or "").strip() or None,
+            kb_query=(_clean_str(data.get("kb_query") or data.get("kb_search")) or "").strip() or None,
             code=_clean_str(data.get("code")),
             patch=_clean_str(data.get("patch")),
         )
     else:
         hypothesis = extract_tag(text, "hypothesis") or ""
         bound = extract_tag(text, "bound") or ""
-        kb_query = extract_tag(text, "kb_query") or None
+        kb_query = extract_tag(text, "kb_query") or extract_tag(text, "kb_search") or None
         code = _extract_block(text, "code")
         patch = _extract_block(text, "patch")
         if code is None and patch is None:

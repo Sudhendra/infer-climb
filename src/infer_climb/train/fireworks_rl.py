@@ -32,7 +32,7 @@ import math
 import os
 import random
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -63,6 +63,8 @@ from infer_climb.loop.method_prompt import (
     format_turn_state,
     parse_llm_response,
 )
+from infer_climb.tools.lxe_kb import LxeKnowledgeBase, TechniqueHit
+from infer_climb.train.fireworks_sft import encode_sft_record
 from infer_climb.train.fireworks_smoke import (
     DEFAULT_BASE_MODEL,
     SERVERLESS_TRAINING_URL,
@@ -174,6 +176,20 @@ def is_candidate_harness_crash(exc: Exception) -> bool:
     return "timing harness failed" in msg or "timing harness timed out" in msg
 
 
+def _compact_reason(reason: str, limit: int = 400) -> str:
+    """Preserve both front (exception headline) and tail (traceback end) when compacting."""
+    text = (reason or "").strip()
+    if len(text) <= limit:
+        return text
+    if limit <= 130:
+        half = max(1, (limit - 5) // 2)
+        tail_len = max(1, limit - half - 5)
+        return f"{text[:half]} ... {text[-tail_len:]}"
+    head_len = limit - 120
+    tail_len = 110
+    return f"{text[:head_len]} ... {text[-tail_len:]}"
+
+
 def compute_hierarchical_turn_reward(
     inp: TurnOutcomeInput,
     log2_cap: float = REWARD_KEEP_LOG2_CAP,
@@ -242,6 +258,12 @@ class TurnRollout:
     recovered: bool = False
     stacked: bool = False
     wall_s: float = 0.0
+    arm: str = "D_rl"
+    kb_query: str | None = None
+    kb_hit_ids: list[str] = field(default_factory=list)
+    kb_prompt_ids: list[int] | None = None
+    kb_comp_ids: list[int] | None = None
+    kb_comp_logprobs: list[float] | None = None
 
 
 @dataclass
@@ -255,6 +277,7 @@ class TrajectoryRollout:
     total_reward: float | None = None
     best_speedup: float = 1.0
     infra_error_reason: str | None = None
+    arm: str = "D_rl"
 
 
 def compute_group_advantages(
@@ -436,22 +459,54 @@ def compute_turn_group_advantages(
     }
 
 
+def parse_levels_arg(levels_arg: str | None) -> set[int] | None:
+    """Parse optional comma-separated ``--levels`` CLI argument (e.g. ``'1,2'`` -> ``{1, 2}``)."""
+    if levels_arg is None:
+        return None
+    parts = [p.strip() for p in levels_arg.split(",") if p.strip()]
+    if not parts:
+        return None
+    allowed: set[int] = set()
+    for p in parts:
+        try:
+            allowed.add(int(p))
+        except ValueError as exc:
+            raise ValueError(f"Invalid level in --levels {levels_arg!r}: {p!r}") from exc
+    return allowed
+
+
+def filter_tasks_by_levels(
+    tasks: Sequence[TaskSpec],
+    levels: str | set[int] | None,
+) -> list[TaskSpec]:
+    """Filter tasks by ``int(t.metadata.get('level', 0)) in allowed_levels``."""
+    allowed = parse_levels_arg(levels) if isinstance(levels, str) else levels
+    if not allowed:
+        return list(tasks)
+    filtered = [t for t in tasks if int(t.metadata.get("level", 0)) in allowed]
+    if not filtered:
+        raise ValueError(f"No tasks matched --levels={sorted(allowed)}")
+    return filtered
+
+
 def sample_stratified_task_batch(
     tasks: Sequence[TaskSpec],
     batch_size: int,
     rng: random.Random,
     level_pools: dict[str, list[TaskSpec]],
 ) -> list[TaskSpec]:
-    """Sample a level-balanced task batch (50/50 L1 vs L2/L3) without replacement per epoch.
+    """Sample a level-balanced task batch without replacement per epoch.
 
-    Refills each stratum pool cleanly when exhausted and avoids duplicate task IDs
-    within the same step whenever the stratum has enough distinct tasks.
+    Balances 50/50 across L1 vs L2/L3 (which is 50/50 L1 vs L2 when filtered to
+    ``--levels 1,2``), or evenly across all present levels when L1 is absent
+    (e.g. ``--levels 2,3``). Refills each stratum pool cleanly when exhausted
+    and avoids duplicate task IDs within the same step whenever possible.
     """
     if batch_size <= 0 or not tasks:
         return []
 
-    l1_tasks = [t for t in tasks if t.metadata.get("level") == 1]
-    l23_tasks = [t for t in tasks if t.metadata.get("level") != 1]
+    l1_tasks = [t for t in tasks if int(t.metadata.get("level", 0)) == 1]
+    non_l1_tasks = [t for t in tasks if int(t.metadata.get("level", 0)) != 1]
 
     def _draw(key: str, source: list[TaskSpec], count: int, exclude_ids: set[str]) -> list[TaskSpec]:
         if count <= 0 or not source:
@@ -473,14 +528,27 @@ def sample_stratified_task_batch(
         return drawn
 
     chosen_ids: set[str] = set()
-    if l1_tasks and l23_tasks:
+    if l1_tasks and non_l1_tasks:
         n_l1 = batch_size // 2
-        n_l23 = batch_size - n_l1
-        batch = _draw("l1", l1_tasks, n_l1, chosen_ids) + _draw("l2_l3", l23_tasks, n_l23, chosen_ids)
-    elif l1_tasks:
-        batch = _draw("l1", l1_tasks, batch_size, chosen_ids)
+        n_other = batch_size - n_l1
+        batch = _draw("l1", l1_tasks, n_l1, chosen_ids) + _draw("l2_l3", non_l1_tasks, n_other, chosen_ids)
     else:
-        batch = _draw("l2_l3", l23_tasks, batch_size, chosen_ids)
+        by_level: dict[int, list[TaskSpec]] = {}
+        for t in tasks:
+            lvl = int(t.metadata.get("level", 0))
+            by_level.setdefault(lvl, []).append(t)
+        levels_present = sorted(by_level)
+        if len(levels_present) >= 2:
+            base = batch_size // len(levels_present)
+            rem = batch_size - base * len(levels_present)
+            batch = []
+            for idx, lvl in enumerate(levels_present):
+                cnt = base + (1 if idx < rem else 0)
+                batch.extend(_draw(f"l{lvl}", by_level[lvl], cnt, chosen_ids))
+        elif l1_tasks:
+            batch = _draw("l1", l1_tasks, batch_size, chosen_ids)
+        else:
+            batch = _draw("l2_l3", non_l1_tasks, batch_size, chosen_ids)
 
     rng.shuffle(batch)
     return batch
@@ -540,6 +608,250 @@ def build_rl_datum(
         model_input=sdk.ModelInput.from_ints(input_ids),
         loss_fn_inputs=loss_fn_inputs,
     )
+
+
+def build_turn_rl_datums(
+    tr: TurnRollout,
+    advantage: float,
+    *,
+    max_seq_tokens: int = 16384,
+    include_weights: bool = False,
+) -> tuple[list[sdk.Datum], int]:
+    """Build RL ``sdk.Datum`` items for a turn (KB-search datum + code datum when KB was queried).
+
+    Returns ``(datums, completion_tokens_count)``. Both the KB-search turn and the follow-up
+    code turn share the turn's advantage so RL trains what to query AND how to use hits.
+    """
+    if tr.reward is None:
+        return [], 0
+    out: list[sdk.Datum] = []
+    comp_tokens = 0
+    if tr.kb_prompt_ids and tr.kb_comp_ids and tr.kb_comp_logprobs:
+        d_kb = build_rl_datum(
+            tr.kb_prompt_ids,
+            tr.kb_comp_ids,
+            tr.kb_comp_logprobs,
+            advantage,
+            max_seq_tokens=max_seq_tokens,
+            include_weights=include_weights,
+        )
+        if d_kb is not None:
+            out.append(d_kb)
+            comp_tokens += len(tr.kb_comp_ids)
+    if tr.comp_ids and tr.comp_logprobs:
+        d_code = build_rl_datum(
+            tr.prompt_ids,
+            tr.comp_ids,
+            tr.comp_logprobs,
+            advantage,
+            max_seq_tokens=max_seq_tokens,
+            include_weights=include_weights,
+        )
+        if d_code is not None:
+            out.append(d_code)
+            comp_tokens += len(tr.comp_ids)
+    return out, comp_tokens
+
+
+# --------------------------------------------------------------------------- SFT-anchor replay
+
+
+def load_sft_replay_datums(
+    jsonl_path: Path,
+    tok: Any,
+    tmpl: Any,
+    eos_id: int,
+    *,
+    max_seq_tokens: int = 16384,
+    reasoning_effort: str = "low",
+    template_kwargs: dict[str, Any] | None = None,
+) -> list[sdk.Datum]:
+    """Load and pre-encode an SFT JSONL dataset into ``cross_entropy`` ``sdk.Datum`` objects."""
+    if not jsonl_path.exists():
+        raise FileNotFoundError(f"SFT replay dataset not found: {jsonl_path}")
+    datums: list[sdk.Datum] = []
+    for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        enc = encode_sft_record(
+            tok,
+            tmpl,
+            eos_id,
+            json.loads(line),
+            max_seq_tokens=max_seq_tokens,
+            reasoning_effort=reasoning_effort,
+            template_kwargs=template_kwargs,
+        )
+        if enc is not None:
+            datums.append(enc[0])
+    return datums
+
+
+class SftReplayPool:
+    """Cycling shuffled without-replacement sampler over pre-encoded SFT datums."""
+
+    def __init__(self, datums: Sequence[sdk.Datum], *, seed: int = 42) -> None:
+        self._all: list[sdk.Datum] = list(datums)
+        self._rng = random.Random(seed)
+        self._pool: list[sdk.Datum] = []
+
+    def __len__(self) -> int:
+        return len(self._all)
+
+    def sample_batch(self, batch_size: int) -> list[sdk.Datum]:
+        if batch_size <= 0 or not self._all:
+            return []
+        batch: list[sdk.Datum] = []
+        for _ in range(batch_size):
+            if not self._pool:
+                self._pool = list(self._all)
+                self._rng.shuffle(self._pool)
+            batch.append(self._pool.pop())
+        return batch
+
+
+def maybe_run_sft_replay_step(
+    *,
+    trainer: Any,
+    step: int,
+    lr_cur: float,
+    replay_pool: SftReplayPool | None,
+    replay_every: int,
+    replay_batch: int,
+    replay_lr_scale: float,
+    weight_decay: float = 0.01,
+    grad_clip_norm: float = 1.0,
+) -> dict[str, Any] | None:
+    """Run one gentle SFT-anchor ``cross_entropy`` update every ``replay_every`` RL steps."""
+    if replay_pool is None or len(replay_pool) == 0 or replay_every <= 0 or replay_batch <= 0:
+        return None
+    if step <= 0 or step % replay_every != 0:
+        return None
+    batch = replay_pool.sample_batch(replay_batch)
+    if not batch:
+        return None
+    t0 = time.monotonic()
+    replay_lr = float(lr_cur) * float(replay_lr_scale)
+    fb = trainer.forward_backward(batch, "cross_entropy").result()
+    trainer.optim_step(
+        sdk.AdamParams(
+            learning_rate=replay_lr,
+            weight_decay=weight_decay,
+            grad_clip_norm=grad_clip_norm,
+        )
+    ).result()
+    metrics = dict(getattr(fb, "metrics", None) or {})
+    loss_sum = float(metrics.get("loss:sum", metrics.get("loss", 0.0)))
+    resp_toks = float(metrics.get("response_tokens", 0.0))
+    sft_loss = loss_sum / resp_toks if resp_toks > 0.0 else loss_sum
+    return {
+        "sft_replay_loss": round(float(sft_loss), 5),
+        "sft_replay_lr": round(replay_lr, 8),
+        "sft_replay_datums": len(batch),
+        "sft_replay_response_tokens": resp_toks,
+        "sft_replay_wall_s": round(time.monotonic() - t0, 2),
+    }
+
+
+# --------------------------------------------------------------------------- mixed bare + KB helpers
+
+
+def assign_mixed_kb_arms(
+    tasks: Sequence[TaskSpec],
+    *,
+    base_arm: Arm,
+    mixed_kb_prob: float,
+    rng: random.Random,
+) -> list[Arm]:
+    """Assign per-task arms balancing ``B_lxe_method`` (+KB) evenly across present task levels.
+
+    When ``mixed_kb_prob == 0.5`` with e.g. 2 L1 + 2 L2 tasks, assigns exactly 1 L1 + 1 L2
+    to ``B_lxe_method`` and the remaining 1 L1 + 1 L2 to ``base_arm``.
+    """
+    n = len(tasks)
+    if n == 0:
+        return []
+    if mixed_kb_prob <= 0.0:
+        return [base_arm] * n
+    if mixed_kb_prob >= 1.0:
+        return ["B_lxe_method"] * n
+
+    target_kb = max(0, min(n, int(round(n * mixed_kb_prob))))
+    by_level: dict[int, list[int]] = {}
+    for idx, task in enumerate(tasks):
+        lvl = int(task.metadata.get("level", 0))
+        by_level.setdefault(lvl, []).append(idx)
+
+    kb_indices: set[int] = set()
+    remainders: list[tuple[float, float, int, list[int]]] = []
+    for lvl in sorted(by_level):
+        idxs = list(by_level[lvl])
+        rng.shuffle(idxs)
+        exact = len(idxs) * mixed_kb_prob
+        take = int(math.floor(exact))
+        kb_indices.update(idxs[:take])
+        leftover = idxs[take:]
+        if leftover:
+            remainders.append((exact - take, rng.random(), lvl, leftover))
+
+    needed = target_kb - len(kb_indices)
+    if needed > 0 and remainders:
+        remainders.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _frac, _tie, _lvl, leftover in remainders:
+            if needed <= 0:
+                break
+            kb_indices.add(leftover[0])
+            needed -= 1
+
+    return ["B_lxe_method" if i in kb_indices else base_arm for i in range(n)]
+
+
+def _safe_kb_search(
+    kb: Any,
+    query: str,
+    *,
+    hardware: str = "L4",
+    limit: int = 3,
+) -> list[TechniqueHit]:
+    """Query ``kb`` with hardware filter and graceful unfiltered fallback; never raises."""
+    hits: list[TechniqueHit] = []
+    try:
+        hits = list(kb.search(query, hardware=hardware, limit=limit) or [])
+    except TypeError:
+        try:
+            hits = list(kb.search(query, limit=limit) or [])
+        except Exception:
+            return []
+    except Exception:
+        return []
+    if not hits:
+        try:
+            hits = list(kb.search(query, limit=limit) or [])
+        except Exception:
+            return []
+    return hits
+
+
+def _format_kb_hits_message(query: str, hits: Sequence[TechniqueHit]) -> str:
+    """Format follow-up KB hits message matching ``runner.py``'s ``B_lxe_method`` format."""
+    lines = ["## Knowledge base hits"]
+    if hits:
+        for hit in hits:
+            hw = ", ".join(hit.hardware) if hit.hardware else "any"
+            lines.append(f"- [{hit.id}] {hit.name} ({hit.category}; hardware: {hw}; source: {hit.source})")
+            lines.append(f"  {hit.summary.strip()}")
+            if hit.body:
+                lines.append("  " + hit.body.strip().replace("\n", "\n  "))
+    else:
+        lines.append(f"(no matching techniques found for query: {query!r})")
+    lines += [
+        "",
+        "Note: you have used all knowledge-base lookups for this turn. Commit a candidate now; "
+        "a reply without <code> or <patch> is invalid.",
+        "",
+        "Propose the next single change in the required response format.",
+    ]
+    return "\n".join(lines)
 
 
 def rl_cosine_lr(step: int, total_steps: int, lr_max: float, lr_min: float, warmup_steps: int = 0) -> float:
@@ -759,7 +1071,7 @@ def run_multi_turn_rollout(
                     if is_candidate_harness_crash(exc):
                         harness_crashed = True
                         outcome = "invalid"
-                        reason = err_text[-600:]
+                        reason = _compact_reason(err_text, limit=750)
                     else:
                         infra_error = True
                         outcome = "error"
@@ -847,17 +1159,18 @@ def run_multi_turn_rollout(
             hypothesis.strip() or reason.strip()
         ):
             label = hypothesis.strip() or f"turn {turn} candidate"
-            entry = f"{label} -- {reason[:240]}"
+            entry = f"{label} -- {_compact_reason(reason, limit=320)}"
             if entry not in dead_list:
                 dead_list.append(entry)
 
+        compact_hist_reason = _compact_reason(reason, limit=550)
         history.append(
             {
                 "turn": turn,
                 "hypothesis": hypothesis,
                 "outcome": outcome,
                 "median_gain": median_gain,
-                "reason": reason[:500],
+                "reason": compact_hist_reason,
             }
         )
         turn_rollouts.append(
@@ -869,7 +1182,7 @@ def run_multi_turn_rollout(
                 reward=turn_reward,
                 category=category,
                 outcome=outcome,
-                reason=reason[:500],
+                reason=compact_hist_reason,
                 hypothesis=hypothesis[:240],
                 finish_reason=finish_reason,
                 kept=kept,
@@ -879,6 +1192,7 @@ def run_multi_turn_rollout(
                 recovered=recovered,
                 stacked=stacked,
                 wall_s=time.monotonic() - t0,
+                arm=arm,
             )
         )
         prev_category = category
@@ -891,6 +1205,7 @@ def run_multi_turn_rollout(
         valid=True,
         total_reward=total_reward,
         best_speedup=cum_speedup,
+        arm=arm,
     )
 
 
@@ -903,6 +1218,12 @@ class _WaveTrajState:
     group_idx: int
     rollout_seed: int
     best_code: str
+    arm: Arm = "D_rl"
+    use_kb: bool = False
+    system_prompt: str = ""
+    require_bound: bool = True
+    show_dead_list: bool = True
+    pending_hits: list[TechniqueHit] = field(default_factory=list)
     cum_speedup: float = 1.0
     history: list[dict[str, Any]] = field(default_factory=list)
     dead_list: list[str] = field(default_factory=list)
@@ -944,12 +1265,20 @@ def run_wave_rollouts(
     modal_workers: int = 8,
     reward_cap: float = REWARD_KEEP_LOG2_CAP,
     sample_fn: Any = None,
+    kb: Any = None,
+    mixed_kb_prob: float = 0.0,
+    kb_hardware: str = "L4",
+    kb_limit: int = 3,
+    task_arms: Mapping[str, Arm] | Sequence[Arm] | None = None,
 ) -> dict[str, list[TrajectoryRollout]]:
     """Execute synchronized wave-batched multi-turn rollouts across all tasks in a step.
 
     For each turn ``1..turns``:
       - Wave 1 (Fireworks sampling): sample ALL active trajectories in parallel
         (``sample_workers``) with zero Modal GPU containers running.
+      - Wave 1b (Optional KB follow-up): for KB-enabled ``B_lxe_method`` trajectories
+        that emitted ``<kb_query>`` / ``<kb_search>`` without code/patch, run KB search
+        and ONE parallel follow-up sampling wave (capped at 1 KB query per turn).
       - Wave 2 (Local CPU parse + AST lint): decode, parse ``<code/patch>``, apply
         patch, and run static anti-hack capture lint locally; drop truncated,
         parse-error, and lint-failing candidates before touching Modal.
@@ -960,16 +1289,40 @@ def run_wave_rollouts(
       - Wave 4 (State update): compute hierarchical rewards, update incumbent code,
         cumulative speedup, dead list, history, and ``prev_category``.
     """
-    system = build_system_prompt(arm, include_lxe_tool=False)
-    require_bound = arm_requires_bound(arm)
-    show_dead_list = arm_shows_dead_list(arm)
     sampler = _sample_one_turn if sample_fn is None else sample_fn
+
+    if isinstance(task_arms, Mapping):
+        assigned_arms: list[Arm] = [task_arms.get(t.task_id, arm) for t in tasks]
+    elif task_arms is not None:
+        assigned_arms = list(task_arms)
+        if len(assigned_arms) != len(tasks):
+            raise ValueError(f"task_arms length ({len(assigned_arms)}) != tasks length ({len(tasks)})")
+    else:
+        assigned_arms = assign_mixed_kb_arms(
+            tasks,
+            base_arm=arm,
+            mixed_kb_prob=mixed_kb_prob,
+            rng=random.Random(base_seed),
+        )
+
+    prompt_cache: dict[tuple[Arm, bool], str] = {}
+
+    def _get_system_prompt(a: Arm, use_kb_flag: bool) -> str:
+        key = (a, use_kb_flag)
+        if key not in prompt_cache:
+            prompt_cache[key] = build_system_prompt(a, include_lxe_tool=use_kb_flag)
+        return prompt_cache[key]
 
     kw = dict(template_kwargs)
     kw["reasoning_effort"] = normalize_reasoning_effort(family, reasoning_effort)
 
     states: list[_WaveTrajState] = []
     for t_idx, task in enumerate(tasks):
+        t_arm = assigned_arms[t_idx]
+        t_use_kb = bool(kb is not None and t_arm == "B_lxe_method")
+        t_system = _get_system_prompt(t_arm, t_use_kb)
+        t_req_bound = arm_requires_bound(t_arm)
+        t_show_dead = arm_shows_dead_list(t_arm)
         for g_idx in range(group_size):
             states.append(
                 _WaveTrajState(
@@ -978,6 +1331,11 @@ def run_wave_rollouts(
                     group_idx=g_idx,
                     rollout_seed=base_seed + t_idx * 100 + g_idx,
                     best_code=task.baseline_code,
+                    arm=t_arm,
+                    use_kb=t_use_kb,
+                    system_prompt=t_system,
+                    require_bound=t_req_bound,
+                    show_dead_list=t_show_dead,
                 )
             )
 
@@ -988,6 +1346,7 @@ def run_wave_rollouts(
 
         # ---- Wave 1: Build prompts & sample ALL active trajectories on Fireworks ----
         prompt_ids_by_idx: dict[int, list[int]] = {}
+        state_str_by_idx: dict[int, str] = {}
         turn_t0_by_idx: dict[int, float] = {}
         for i in active_indices:
             st = states[i]
@@ -998,11 +1357,13 @@ def run_wave_rollouts(
                 st.best_code,
                 st.history,
                 st.dead_list,
-                kb_hits=None,
-                show_dead_list=show_dead_list,
+                kb_hits=st.pending_hits or None,
+                show_dead_list=st.show_dead_list,
             )
+            st.pending_hits = []
+            state_str_by_idx[i] = state_str
             prompt_str = tmpl.render(
-                messages=[{"role": "system", "content": system}, {"role": "user", "content": state_str}],
+                messages=[{"role": "system", "content": st.system_prompt}, {"role": "user", "content": state_str}],
                 add_generation_prompt=True,
                 **kw,
             )
@@ -1047,10 +1408,131 @@ def run_wave_rollouts(
                     reason=err_msg,
                     cum_speedup=st.cum_speedup,
                     wall_s=time.monotonic() - turn_t0_by_idx[i],
+                    arm=st.arm,
                 )
             )
             st.valid = False
             st.infra_error_reason = err_msg
+
+        # ---- Wave 1b: Optional KB lookup + ONE follow-up sampling wave (capped at 1 per turn) ----
+        kb_step_by_idx: dict[int, dict[str, Any]] = {}
+        inline_kb_by_idx: dict[int, tuple[str, list[str]]] = {}
+        if kb is not None:
+            for i in active_indices:
+                if i not in sampled_by_idx:
+                    continue
+                st = states[i]
+                if not st.use_kb:
+                    continue
+                comp_ids, comp_logprobs, finish_reason = sampled_by_idx[i]
+                if finish_reason == "length":
+                    continue
+                decoded = tok.decode(comp_ids, skip_special_tokens=False)
+                cleaned = _strip_trailing_stops(decoded, stop_strings)
+                _reasoning, content = split_reasoning_and_content(cleaned, starts_in_think=starts_in_think)
+                proposal = parse_llm_response(content, require_bound=st.require_bound)
+                if proposal.kb_query and not proposal.code and not proposal.patch:
+                    kb_step_by_idx[i] = {
+                        "kb_query": proposal.kb_query,
+                        "kb_prompt_ids": prompt_ids_by_idx[i],
+                        "kb_comp_ids": comp_ids,
+                        "kb_comp_logprobs": comp_logprobs,
+                        "first_content": content,
+                        "kb_hit_ids": [],
+                    }
+                elif proposal.kb_query and proposal.has_candidate:
+                    hits = _safe_kb_search(kb, proposal.kb_query, hardware=kb_hardware, limit=kb_limit)
+                    st.pending_hits = hits
+                    inline_kb_by_idx[i] = (proposal.kb_query, [h.id for h in hits])
+
+        if kb_step_by_idx:
+            kb_hits_by_idx: dict[int, list[TechniqueHit]] = {}
+            with ThreadPoolExecutor(max_workers=min(len(kb_step_by_idx), max(1, sample_workers))) as kb_pool:
+                kb_fut_to_idx = {
+                    kb_pool.submit(
+                        _safe_kb_search,
+                        kb,
+                        kb_rec["kb_query"],
+                        hardware=kb_hardware,
+                        limit=kb_limit,
+                    ): i
+                    for i, kb_rec in kb_step_by_idx.items()
+                }
+                for fut in as_completed(kb_fut_to_idx):
+                    i = kb_fut_to_idx[fut]
+                    try:
+                        kb_hits_by_idx[i] = fut.result()
+                    except Exception:
+                        kb_hits_by_idx[i] = []
+
+            for i, kb_rec in kb_step_by_idx.items():
+                st = states[i]
+                hits = kb_hits_by_idx.get(i, [])
+                kb_rec["kb_hit_ids"] = [h.id for h in hits]
+                kb_hits_msg = _format_kb_hits_message(kb_rec["kb_query"], hits)
+                followup_prompt_str = tmpl.render(
+                    messages=[
+                        {"role": "system", "content": st.system_prompt},
+                        {"role": "user", "content": state_str_by_idx[i]},
+                        {"role": "assistant", "content": kb_rec["first_content"]},
+                        {"role": "user", "content": kb_hits_msg},
+                    ],
+                    add_generation_prompt=True,
+                    **kw,
+                )
+                prompt_ids_by_idx[i] = [
+                    int(tid) for tid in tok.encode(followup_prompt_str, add_special_tokens=False).ids
+                ]
+
+            followup_err_by_idx: dict[int, str] = {}
+            with ThreadPoolExecutor(max_workers=max(1, sample_workers)) as followup_pool:
+                f_fut_to_idx = {
+                    followup_pool.submit(
+                        sampler,
+                        sampling_client,
+                        prompt_ids_by_idx[i],
+                        max_tokens=max_tokens,
+                        temperature=temperature,
+                        top_p=top_p,
+                        stop_strings=stop_strings,
+                        seed=states[i].rollout_seed + turn * 1009 + 503,
+                        timeout_s=sample_timeout_s,
+                    ): i
+                    for i in kb_step_by_idx
+                }
+                for fut in as_completed(f_fut_to_idx):
+                    i = f_fut_to_idx[fut]
+                    try:
+                        sampled_by_idx[i] = fut.result()
+                    except Exception as exc:
+                        followup_err_by_idx[i] = redact_secrets(str(exc))[:400]
+
+            for i, err_msg in followup_err_by_idx.items():
+                st = states[i]
+                kb_rec = kb_step_by_idx[i]
+                sampled_by_idx.pop(i, None)
+                st.turn_rollouts.append(
+                    TurnRollout(
+                        turn=turn,
+                        prompt_ids=prompt_ids_by_idx[i],
+                        comp_ids=[],
+                        comp_logprobs=[],
+                        reward=None,
+                        category="infra_error",
+                        outcome="error",
+                        reason=err_msg,
+                        cum_speedup=st.cum_speedup,
+                        wall_s=time.monotonic() - turn_t0_by_idx[i],
+                        arm=st.arm,
+                        kb_query=kb_rec["kb_query"],
+                        kb_hit_ids=list(kb_rec["kb_hit_ids"]),
+                        kb_prompt_ids=kb_rec["kb_prompt_ids"],
+                        kb_comp_ids=kb_rec["kb_comp_ids"],
+                        kb_comp_logprobs=kb_rec["kb_comp_logprobs"],
+                    )
+                )
+                st.valid = False
+                st.infra_error_reason = err_msg
 
         # ---- Wave 2: Local CPU decode, parse, patch-apply, and AST capture-lint ----
         parsed_by_idx: dict[int, dict[str, Any]] = {}
@@ -1088,7 +1570,7 @@ def run_wave_rollouts(
                     "reply truncated at max_tokens; keep reasoning concise and emit complete <code>"
                 )
             else:
-                proposal = parse_llm_response(content, require_bound=require_bound)
+                proposal = parse_llm_response(content, require_bound=st.require_bound)
                 rec["hypothesis"] = proposal.hypothesis
                 if proposal.errors or not proposal.has_candidate:
                     rec["parse_error"] = True
@@ -1139,7 +1621,7 @@ def run_wave_rollouts(
                         if is_candidate_harness_crash(exc):
                             rec["harness_crashed"] = True
                             rec["outcome"] = "invalid"
-                            rec["reason"] = err_text[-600:]
+                            rec["reason"] = _compact_reason(err_text, limit=750)
                         else:
                             rec["infra_error"] = True
                             rec["outcome"] = "error"
@@ -1184,6 +1666,19 @@ def run_wave_rollouts(
                 continue
             st = states[i]
             rec = parsed_by_idx[i]
+            kb_rec = kb_step_by_idx.get(i)
+            inline_kb = inline_kb_by_idx.get(i)
+            tr_kb_query = (
+                kb_rec["kb_query"]
+                if kb_rec is not None
+                else (inline_kb[0] if inline_kb is not None else None)
+            )
+            tr_kb_hit_ids = (
+                list(kb_rec["kb_hit_ids"])
+                if kb_rec is not None
+                else (list(inline_kb[1]) if inline_kb is not None else [])
+            )
+
             turn_reward, category = compute_hierarchical_turn_reward(
                 TurnOutcomeInput(
                     turn=turn,
@@ -1217,6 +1712,12 @@ def run_wave_rollouts(
                         finish_reason=rec["finish_reason"],
                         cum_speedup=st.cum_speedup,
                         wall_s=time.monotonic() - turn_t0_by_idx[i],
+                        arm=st.arm,
+                        kb_query=tr_kb_query,
+                        kb_hit_ids=tr_kb_hit_ids,
+                        kb_prompt_ids=kb_rec["kb_prompt_ids"] if kb_rec is not None else None,
+                        kb_comp_ids=kb_rec["kb_comp_ids"] if kb_rec is not None else None,
+                        kb_comp_logprobs=kb_rec["kb_comp_logprobs"] if kb_rec is not None else None,
                     )
                 )
                 st.valid = False
@@ -1243,17 +1744,18 @@ def run_wave_rollouts(
                 hypothesis.strip() or reason.strip()
             ):
                 label = hypothesis.strip() or f"turn {turn} candidate"
-                entry = f"{label} -- {reason[:240]}"
+                entry = f"{label} -- {_compact_reason(reason, limit=320)}"
                 if entry not in st.dead_list:
                     st.dead_list.append(entry)
 
+            compact_hist_reason = _compact_reason(reason, limit=550)
             st.history.append(
                 {
                     "turn": turn,
                     "hypothesis": hypothesis,
                     "outcome": outcome,
                     "median_gain": median_gain,
-                    "reason": reason[:500],
+                    "reason": compact_hist_reason,
                 }
             )
             st.turn_rollouts.append(
@@ -1265,7 +1767,7 @@ def run_wave_rollouts(
                     reward=turn_reward,
                     category=category,
                     outcome=outcome,
-                    reason=reason[:500],
+                    reason=compact_hist_reason,
                     hypothesis=hypothesis[:240],
                     finish_reason=rec["finish_reason"],
                     kept=kept,
@@ -1275,6 +1777,12 @@ def run_wave_rollouts(
                     recovered=recovered,
                     stacked=stacked,
                     wall_s=time.monotonic() - turn_t0_by_idx[i],
+                    arm=st.arm,
+                    kb_query=tr_kb_query,
+                    kb_hit_ids=tr_kb_hit_ids,
+                    kb_prompt_ids=kb_rec["kb_prompt_ids"] if kb_rec is not None else None,
+                    kb_comp_ids=kb_rec["kb_comp_ids"] if kb_rec is not None else None,
+                    kb_comp_logprobs=kb_rec["kb_comp_logprobs"] if kb_rec is not None else None,
                 )
             )
             st.prev_category = category
@@ -1295,6 +1803,7 @@ def run_wave_rollouts(
                 total_reward=total_reward,
                 best_speedup=st.cum_speedup,
                 infra_error_reason=st.infra_error_reason,
+                arm=st.arm,
             )
         )
     for task_id in trajectories_by_task:
@@ -1410,6 +1919,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help="Draw level-balanced 50/50 L1 vs L2/L3 task batches per step",
     )
+    parser.add_argument(
+        "--levels",
+        default=None,
+        help="Optional comma-separated KernelBench levels to train on (e.g. '1,2'; default: all levels)",
+    )
+    parser.add_argument(
+        "--sft-replay-data",
+        type=Path,
+        default=None,
+        help="Optional SFT JSONL file for periodic cross_entropy anchor replay (e.g. data/sft_v1/train.jsonl)",
+    )
+    parser.add_argument(
+        "--sft-replay-every",
+        type=int,
+        default=0,
+        help="Run 1 SFT anchor cross_entropy update every N RL steps (0 disables replay)",
+    )
+    parser.add_argument(
+        "--sft-replay-batch",
+        type=int,
+        default=8,
+        help="Number of SFT datums per anchor replay update",
+    )
+    parser.add_argument(
+        "--sft-replay-lr-scale",
+        type=float,
+        default=0.25,
+        help="Multiplier on current RL learning rate for SFT anchor replay updates",
+    )
+    parser.add_argument(
+        "--mixed-kb-prob",
+        type=float,
+        default=0.0,
+        help="Fraction [0.0, 1.0] of tasks per step run with B_lxe_method + live LxeKnowledgeBase",
+    )
+    parser.add_argument(
+        "--lxe-repo",
+        default=None,
+        help="Optional local path to lxe/inference-optimization checkout for LxeKnowledgeBase",
+    )
     parser.add_argument("--gpu", default=DEFAULT_GPU)
     parser.add_argument("--eval-rounds", type=int, default=2)
     parser.add_argument("--aa-band", type=float, default=0.005)
@@ -1449,6 +1998,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
     if args.init_state and args.init_adapter:
         raise ValueError("Pass at most one of --init-state or --init-adapter")
+    if not (0.0 <= args.mixed_kb_prob <= 1.0):
+        raise ValueError("--mixed-kb-prob must be in [0.0, 1.0]")
+    if args.sft_replay_every < 0:
+        raise ValueError("--sft-replay-every must be >= 0")
+    if args.sft_replay_every > 0 and args.sft_replay_data is None:
+        raise ValueError("--sft-replay-data must be set when --sft-replay-every > 0")
+    if args.sft_replay_batch <= 0:
+        raise ValueError("--sft-replay-batch must be > 0")
+    if args.sft_replay_lr_scale < 0.0:
+        raise ValueError("--sft-replay-lr-scale must be >= 0.0")
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.out_dir / "rl_log.jsonl"
@@ -1459,7 +2018,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if not all_tasks:
         raise RuntimeError(f"No tasks loaded from {args.data}")
     assert_tasks_uncontaminated(all_tasks, pilot_path=args.pilot_path, holdout_path=args.holdout_path)
-    print(f"[1/4] Loaded {len(all_tasks)} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps)")
+    allowed_levels = parse_levels_arg(args.levels)
+    if allowed_levels is not None:
+        before_n = len(all_tasks)
+        all_tasks = filter_tasks_by_levels(all_tasks, allowed_levels)
+        print(
+            f"[1/4] Loaded {before_n} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps); "
+            f"filtered to {len(all_tasks)} tasks for --levels={sorted(allowed_levels)}"
+        )
+    else:
+        print(f"[1/4] Loaded {len(all_tasks)} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps)")
 
     # 2. Load chat tokenizer (supports both GLM-5.3-Flash and Inkling-2-Small)
     resolved_hf_tok = resolve_hf_tokenizer(base_model=args.base_model, hf_tokenizer=args.hf_tokenizer)
@@ -1469,6 +2037,33 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         f"[2/4] Loaded tokenizer {resolved_hf_tok} (family={family}, eos={eos_id}, "
         f"starts_in_think={starts_in_think}, stops={stop_strings})"
     )
+
+    sft_replay_pool: SftReplayPool | None = None
+    if args.sft_replay_data is not None and args.sft_replay_every > 0:
+        sft_datums = load_sft_replay_datums(
+            args.sft_replay_data,
+            tok,
+            tmpl,
+            eos_id,
+            max_seq_tokens=args.max_seq_tokens,
+            reasoning_effort=normalize_reasoning_effort(family, args.reasoning_effort),
+            template_kwargs=template_kwargs,
+        )
+        if not sft_datums:
+            raise RuntimeError(f"No valid SFT replay datums encoded from {args.sft_replay_data}")
+        sft_replay_pool = SftReplayPool(sft_datums, seed=args.seed + 7919)
+        print(
+            f"      Pre-encoded {len(sft_replay_pool)} SFT-anchor replay datums from {args.sft_replay_data} "
+            f"(every={args.sft_replay_every}, batch={args.sft_replay_batch}, lr_scale={args.sft_replay_lr_scale})"
+        )
+
+    kb: LxeKnowledgeBase | None = None
+    if args.mixed_kb_prob > 0.0 or args.lxe_repo is not None:
+        kb = LxeKnowledgeBase(local_repo=args.lxe_repo)
+        print(
+            f"      Enabled mixed KB RL (mixed_kb_prob={args.mixed_kb_prob}, "
+            f"lxe_repo={args.lxe_repo or 'live-http-api'})"
+        )
 
     # 3. Connect to Fireworks Serverless Training API & warm-start LoRA
     print(
@@ -1488,6 +2083,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "adv_clip": args.adv_clip,
         "reward_cap": args.reward_cap,
         "stratify_levels": args.stratify_levels,
+        "levels": sorted(allowed_levels) if allowed_levels is not None else None,
+        "sft_replay_data": str(args.sft_replay_data) if args.sft_replay_data is not None else None,
+        "sft_replay_every": args.sft_replay_every,
+        "sft_replay_batch": args.sft_replay_batch,
+        "sft_replay_lr_scale": args.sft_replay_lr_scale,
+        "sft_replay_pool_size": len(sft_replay_pool) if sft_replay_pool is not None else 0,
+        "mixed_kb_prob": args.mixed_kb_prob,
+        "lxe_repo": args.lxe_repo,
         "sample_workers": args.sample_workers,
         "modal_workers": args.modal_workers,
         "save_state_every": args.save_state_every,
@@ -1633,6 +2236,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         sample_workers=args.sample_workers,
                         modal_workers=args.modal_workers,
                         reward_cap=args.reward_cap,
+                        kb=kb,
+                        mixed_kb_prob=args.mixed_kb_prob,
+                        kb_hardware=executor.gpu,
                     )
                 finally:
                     sampling_client.close()
@@ -1651,6 +2257,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                     {
                                         "step": global_step,
                                         "task_id": traj.task_id,
+                                        "arm": traj.arm,
                                         "group_idx": traj.group_idx,
                                         "valid": traj.valid,
                                         "total_reward": traj.total_reward,
@@ -1660,6 +2267,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                         "turns": [
                                             {
                                                 "turn": tr.turn,
+                                                "arm": tr.arm,
+                                                "kb_query": tr.kb_query,
+                                                "kb_hit_ids": tr.kb_hit_ids,
                                                 "category": tr.category,
                                                 "outcome": tr.outcome,
                                                 "reward": tr.reward,
@@ -1671,6 +2281,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                                 "stacked": tr.stacked,
                                                 "prompt_tokens": len(tr.prompt_ids),
                                                 "comp_tokens": len(tr.comp_ids),
+                                                "kb_comp_tokens": len(tr.kb_comp_ids) if tr.kb_comp_ids else 0,
                                                 "finish_reason": tr.finish_reason,
                                                 "hypothesis": tr.hypothesis,
                                                 "reason": tr.reason,
@@ -1708,18 +2319,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         valid_groups += 1
                         for (idx, turn_idx), adv in sorted(adv_by_tt.items()):
                             tr = group[idx].turns[turn_idx]
-                            if tr.reward is None or not tr.comp_ids:
-                                continue
-                            d = build_rl_datum(
-                                tr.prompt_ids,
-                                tr.comp_ids,
-                                tr.comp_logprobs,
+                            t_datums, t_toks = build_turn_rl_datums(
+                                tr,
                                 adv,
                                 max_seq_tokens=args.max_seq_tokens,
                             )
-                            if d is not None:
-                                datums.append(d)
-                                comp_tokens_trained += len(tr.comp_ids)
+                            datums.extend(t_datums)
+                            comp_tokens_trained += t_toks
                     else:
                         advs, g_stats = compute_group_advantages(group)
                         if not advs:
@@ -1730,23 +2336,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         for idx, adv in advs.items():
                             traj = group[idx]
                             for tr in traj.turns:
-                                if tr.reward is None or not tr.comp_ids:
-                                    continue
-                                d = build_rl_datum(
-                                    tr.prompt_ids,
-                                    tr.comp_ids,
-                                    tr.comp_logprobs,
+                                t_datums, t_toks = build_turn_rl_datums(
+                                    tr,
                                     adv,
                                     max_seq_tokens=args.max_seq_tokens,
                                 )
-                                if d is not None:
-                                    datums.append(d)
-                                    comp_tokens_trained += len(tr.comp_ids)
+                                datums.extend(t_datums)
+                                comp_tokens_trained += t_toks
 
-                # Step 4.4: RL policy update
+                # Step 4.4: RL policy update (+ optional SFT-anchor replay)
                 train_t0 = time.monotonic()
                 fb_metrics: dict[str, Any] = {}
                 optim_metrics: dict[str, Any] = {}
+                sft_replay_info: dict[str, Any] | None = None
                 skipped_optim = False
                 if datums:
                     fb_out = trainer.forward_backward(datums, args.loss_fn).result()
@@ -1760,6 +2362,17 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         grad_accumulation_normalization=grad_acc_norm,
                     ).result()
                     optim_metrics = dict(getattr(opt_out, "metrics", None) or {})
+                    sft_replay_info = maybe_run_sft_replay_step(
+                        trainer=trainer,
+                        step=global_step,
+                        lr_cur=lr_cur,
+                        replay_pool=sft_replay_pool,
+                        replay_every=args.sft_replay_every,
+                        replay_batch=args.sft_replay_batch,
+                        replay_lr_scale=args.sft_replay_lr_scale,
+                        weight_decay=args.weight_decay,
+                        grad_clip_norm=args.grad_clip_norm,
+                    )
                 else:
                     skipped_optim = True
                 train_wall_s = time.monotonic() - train_t0
@@ -1849,6 +2462,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     ),
                     "mean_speedup": round(mean_sp, 4),
                     "max_speedup": round(max_sp, 4),
+                    "kb_tasks": sum(
+                        1
+                        for task in batch_tasks
+                        if trajectories_by_task[task.task_id]
+                        and trajectories_by_task[task.task_id][0].arm == "B_lxe_method"
+                    ),
+                    "kb_queries": sum(1 for tr in valid_turns if tr.kb_query),
+                    "sft_replay_loss": sft_replay_info["sft_replay_loss"] if sft_replay_info else None,
+                    "sft_replay_lr": sft_replay_info["sft_replay_lr"] if sft_replay_info else None,
+                    "sft_replay_datums": sft_replay_info["sft_replay_datums"] if sft_replay_info else 0,
                     "fb_metrics": fb_metrics,
                     "optim_metrics": optim_metrics,
                     "rollout_wall_s": round(rollout_wall_s, 2),
@@ -1894,13 +2517,19 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     lf.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
                 summary["steps_log"].append(step_rec)
 
+                sft_str = (
+                    f" sft_loss={step_rec['sft_replay_loss']:.4f}"
+                    if step_rec["sft_replay_loss"] is not None
+                    else ""
+                )
+                kb_str = f" kb_q={step_rec['kb_queries']}" if args.mixed_kb_prob > 0.0 else ""
                 print(
                     f"      step {global_step}/{total_schedule_steps}: "
                     f"mean_r={step_rec['mean_reward']} keep={step_rec['keep_rate']:.2f} "
                     f"crash={step_rec['crash_rate']:.2f} ex_fail={step_rec['exactness_fail_rate']:.2f} "
                     f"mean_sp={step_rec['mean_speedup']:.3f}x "
                     f"groups={valid_groups}/{args.tasks_per_step} datums={len(datums)} "
-                    f"toks={comp_tokens_trained} lr={lr_cur:.2e} "
+                    f"toks={comp_tokens_trained} lr={lr_cur:.2e}{sft_str}{kb_str} "
                     f"(rollout={rollout_wall_s:.1f}s train={train_wall_s:.1f}s)"
                 )
 
