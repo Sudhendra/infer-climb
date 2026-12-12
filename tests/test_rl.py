@@ -146,6 +146,61 @@ def test_hierarchical_reward_all_categories_and_turn2_bonuses() -> None:
     assert r_stack == pytest.approx(r_2x + 0.50 * math.log2(2.0))
 
 
+def test_turn2_stacking_bonus_capped_on_extreme_speedup() -> None:
+    # Regression test: 26,354x speedup on Turn 2 stacked keep must NOT yield uncapped r=13.74.
+    r_extreme, cat = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=2,
+            kept=True,
+            median_gain=26353.0,
+            aa_band=0.005,
+            prev_category="keep",
+        )
+    )
+    assert cat == "keep"
+    assert r_extreme is not None
+    # Max reward = 0.40 + 6.00 + 0.50 * (6.00 / 1.50) = 8.40 (< 9.0, never 13.74)
+    assert r_extreme == pytest.approx(8.40)
+    assert r_extreme < 9.0
+
+    # Turn-3 stacking is equally capped
+    r_t3, cat_t3 = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=3,
+            kept=True,
+            median_gain=100000.0,
+            aa_band=0.005,
+            prev_category="keep",
+        )
+    )
+    assert cat_t3 == "keep"
+    assert r_t3 == pytest.approx(8.40)
+
+    # Custom log2_cap=2.0 scales the stacking cap proportionally (2.0 / 1.50)
+    r_v1cap, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=2,
+            kept=True,
+            median_gain=26353.0,
+            aa_band=0.005,
+            prev_category="keep",
+        ),
+        log2_cap=2.0,
+    )
+    assert r_v1cap == pytest.approx(REWARD_KEEP_BASE + 2.0 + 0.50 * (2.0 / 1.50))
+
+    # Below the 16x cap, Turn-2 stacking remains strictly monotonic
+    r_4x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=2, kept=True, median_gain=3.0, prev_category="keep")
+    )
+    r_16x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=2, kept=True, median_gain=15.0, prev_category="keep")
+    )
+    assert r_4x == pytest.approx(0.40 + 1.50 * 2.0 + 0.50 * 2.0)
+    assert r_16x == pytest.approx(8.40)
+    assert r_16x == pytest.approx(r_extreme)
+
+
 def test_candidate_crash_vs_infra_error_classification() -> None:
     assert is_candidate_harness_crash(RuntimeError("timing harness failed (exit 1): SyntaxError: invalid syntax"))
     assert is_candidate_harness_crash(RuntimeError("timing harness timed out after 180s"))

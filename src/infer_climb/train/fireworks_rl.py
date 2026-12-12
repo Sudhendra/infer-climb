@@ -207,7 +207,9 @@ def compute_hierarchical_turn_reward(
             if inp.prev_category in RECOVERY_ELIGIBLE_PREV_CATEGORIES:
                 reward += REWARD_TURN2_RECOVERY_BONUS
             elif inp.prev_category == "keep":
-                reward += REWARD_TURN2_STACK_LOG2_COEFF * log2_sp
+                reward += REWARD_TURN2_STACK_LOG2_COEFF * min(
+                    log2_cap / REWARD_KEEP_LOG2_COEFF, log2_sp
+                )
         return float(reward), "keep"
 
     gain = float(inp.median_gain) if inp.median_gain is not None else 0.0

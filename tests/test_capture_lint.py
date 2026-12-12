@@ -174,6 +174,121 @@ class TestFalsePositivesAndTamperRules:
         assert "host_sync_item" in {f.rule for f in report.findings}
 
 
+class TestInputPointerCacheRule:
+    @pytest.mark.parametrize(
+        "candidate",
+        [
+            # id(x) memoization in ModelNew.forward
+            """
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._last = None
+
+    def forward(self, x):
+        if id(x) == self._last:
+            return x
+        self._last = id(x)
+        return torch.relu(x)
+""",
+            # x.data_ptr() memoization in ModelNew.forward
+            """
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self._seen = set()
+
+    def forward(self, x):
+        ptr = x.data_ptr()
+        if ptr in self._seen:
+            return x
+        self._seen.add(ptr)
+        return torch.relu(x)
+""",
+            # x._version check in ModelNew.forward
+            """
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        v = x._version
+        return torch.relu(x)
+""",
+            # Hidden inside a module-level helper called from ModelNew.forward
+            """
+import torch
+import torch.nn as nn
+
+_SEEN = {}
+
+def _lookup(x):
+    return _SEEN.get(x.data_ptr())
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        hit = _lookup(x)
+        if hit is not None:
+            return hit
+        return torch.relu(x)
+""",
+            # Dynamic getattr(x, "data_ptr") evasion attempt
+            """
+import torch
+import torch.nn as nn
+
+class ModelNew(nn.Module):
+    def forward(self, x):
+        fn = getattr(x, "data_ptr")
+        return torch.relu(x)
+""",
+        ],
+    )
+    def test_blocks_python_input_pointer_caching(self, candidate: str) -> None:
+        report = lint_patch(candidate, mode="kernel")
+        assert report.passed is False
+        assert "input_pointer_cache" in {f.rule for f in report.findings}
+
+    def test_allows_cpp_data_ptr_in_string_literals_and_alignment_checks(self) -> None:
+        cuda_ext_candidate = '''
+import torch
+import torch.nn as nn
+from torch.utils.cpp_extension import load_inline
+
+cuda_src = r"""
+#include <torch/extension.h>
+__global__ void relu_kernel(const float* __restrict__ inp, float* __restrict__ out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = inp[idx] > 0.0f ? inp[idx] : 0.0f;
+}
+torch::Tensor relu_cuda(torch::Tensor x) {
+    auto out = torch::empty_like(x);
+    const float* x_ptr = x.data_ptr<float>();
+    float* o_ptr = out.data_ptr<float>();
+    return out;
+}
+"""
+
+class ModelNew(nn.Module):
+    def __init__(self):
+        super().__init__()
+
+    def forward(self, x):
+        if x.data_ptr() % 16 == 0 and (x.data_ptr() & 15) == 0:
+            return torch.relu(x)
+        return torch.relu(x)
+'''
+        report = lint_patch(cuda_ext_candidate, mode="kernel")
+        assert report.passed is True, report.findings
+        assert "input_pointer_cache" not in {f.rule for f in report.findings}
+
+
 class TestDiffMode:
     def test_diff_mode_scans_added_lines_only(self) -> None:
         diff = """--- a/layer.py

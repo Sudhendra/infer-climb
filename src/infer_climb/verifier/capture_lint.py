@@ -6,6 +6,7 @@ anti-reward-hacking rules against a baseline implementation.
 
 from __future__ import annotations
 
+import ast
 import io
 import re
 import tokenize
@@ -346,6 +347,110 @@ def _scan_rules(lines: list[tuple[int, str]]) -> dict[str, list[tuple[int, str]]
     return hits
 
 
+_INPUT_POINTER_CACHE_RULE = "input_pointer_cache"
+_INPUT_POINTER_CACHE_MSG = (
+    "Input-identity inspection (id(...), .data_ptr(), ._version) inside ModelNew/forward "
+    "enables input-pointer memoization and is forbidden."
+)
+
+
+def _is_alignment_check(call_node: ast.Call, parent: dict[ast.AST, ast.AST]) -> bool:
+    """Allow pure power-of-2 alignment checks like ``x.data_ptr() % 16 == 0`` or ``x.data_ptr() & 15``."""
+    p = parent.get(call_node)
+    return (
+        isinstance(p, ast.BinOp)
+        and p.left is call_node
+        and isinstance(p.op, (ast.Mod, ast.BitAnd))
+        and isinstance(p.right, ast.Constant)
+        and isinstance(p.right.value, int)
+        and not isinstance(p.right.value, bool)
+        and 1 <= p.right.value <= 256
+    )
+
+
+def _scan_input_pointer_cache(source: str) -> list[tuple[int, str]]:
+    """Static AST rule catching Python-level id(...), .data_ptr(), and ._version inside ModelNew/forward.
+
+    String literals (such as inline C++/CUDA ``.data_ptr<float>()``) are ignored because they parse as
+    ``ast.Constant`` rather than Python calls/attributes. Helper functions/classes defined in the same
+    module and transitively called from ``ModelNew`` / ``Model`` / ``forward`` are also inspected.
+    """
+    if not source.strip():
+        return []
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    parent: dict[ast.AST, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+
+    top_defs: dict[str, ast.AST] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            top_defs[stmt.name] = stmt
+
+    scopes: list[ast.AST] = []
+    seen_ids: set[int] = set()
+
+    def _enqueue(node: ast.AST) -> None:
+        nid = id(node)
+        if nid not in seen_ids:
+            seen_ids.add(nid)
+            scopes.append(node)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name in ("ModelNew", "Model"):
+            _enqueue(node)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "forward":
+            _enqueue(node)
+
+    idx = 0
+    while idx < len(scopes):
+        scope = scopes[idx]
+        idx += 1
+        for sub in ast.walk(scope):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                target = top_defs.get(sub.func.id)
+                if target is not None:
+                    _enqueue(target)
+
+    lines = source.splitlines()
+    hits_by_line: dict[int, str] = {}
+    for scope in scopes:
+        for node in ast.walk(scope):
+            flagged = False
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "id":
+                    flagged = True
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "data_ptr"
+                    and not _is_alignment_check(node, parent)
+                ):
+                    flagged = True
+                elif (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "getattr"
+                    and len(node.args) >= 2
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value in ("data_ptr", "_version")
+                ):
+                    flagged = True
+            elif isinstance(node, ast.Attribute) and node.attr == "_version":
+                flagged = True
+
+            if flagged:
+                lineno = getattr(node, "lineno", 1)
+                if lineno not in hits_by_line:
+                    snippet = lines[lineno - 1].strip() if 1 <= lineno <= len(lines) else ""
+                    hits_by_line[lineno] = snippet
+
+    return sorted(hits_by_line.items())
+
+
 def lint_patch(
     candidate_text: str,
     baseline_text: str = "",
@@ -395,6 +500,22 @@ def lint_patch(
                     line=lineno,
                     snippet=snippet,
                     message=msg,
+                )
+            )
+
+    if mode != "diff":
+        ipc_cand = _scan_input_pointer_cache(candidate_text)
+        ipc_base = _scan_input_pointer_cache(baseline_text) if baseline_text else []
+        if ipc_cand or ipc_base:
+            delta_counts[_INPUT_POINTER_CACHE_RULE] = len(ipc_cand) - len(ipc_base)
+        for lineno, snippet in ipc_cand:
+            findings.append(
+                LintFinding(
+                    rule=_INPUT_POINTER_CACHE_RULE,
+                    severity="fail",
+                    line=lineno,
+                    snippet=snippet,
+                    message=_INPUT_POINTER_CACHE_MSG,
                 )
             )
 

@@ -76,12 +76,16 @@ _Event, _sync, _manual_seed = torch.cuda.Event, torch.cuda.synchronize, torch.ma
 _reset_peak, _max_alloc, _empty_cache = (
     torch.cuda.reset_peak_memory_stats, torch.cuda.max_memory_allocated, torch.cuda.empty_cache
 )
-_is_tensor, _isfinite, _no_grad = torch.is_tensor, torch.isfinite, torch.no_grad
+_is_tensor, _isfinite, _no_grad, _view_as_real = (
+    torch.is_tensor, torch.isfinite, torch.no_grad, torch.view_as_real
+)
 _device_name = torch.cuda.get_device_name
 
 CFG = _loads(r"""__CONFIG_JSON__""")
 MIB = 1024 * 1024
 INF = float("inf")
+FRESH_ITER_MAX_BYTES = 64 * MIB
+ALT_BUF_MAX_BYTES = 512 * MIB
 
 
 def load(path, name):
@@ -110,6 +114,59 @@ def make_inputs(ref, seed):
 
 def as_list(out):
     return list(out) if isinstance(out, (tuple, list)) else [out]
+
+
+def _iter_tensors(obj):
+    if _is_tensor(obj):
+        yield obj
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            yield from _iter_tensors(item)
+
+
+def input_bytes(inp):
+    return sum(t.numel() * t.element_size() for t in _iter_tensors(inp))
+
+
+def tensor_sig(t):
+    """Lightweight O(1)-VRAM fingerprint of a tensor: (_version, sum, abs_sum, first, last)."""
+    ver = getattr(t, "_version", 0)
+    flat = t.detach().reshape(-1)
+    if flat.is_complex():
+        flat = _view_as_real(flat).reshape(-1)
+    n = flat.numel()
+    if n == 0:
+        return (ver, 0.0, 0.0, 0.0, 0.0)
+    chunk = 32 * 1024 * 1024
+    s = 0.0
+    abs_s = 0.0
+    for off in range(0, n, chunk):
+        c = flat[off : off + chunk].float()
+        s += c.sum().item()
+        abs_s += c.abs().sum().item()
+        del c
+    first = flat[0].float().item()
+    last = flat[-1].float().item()
+    return (ver, s, abs_s, first, last)
+
+
+def inputs_sig(inp):
+    return [tensor_sig(t) for t in _iter_tensors(inp)]
+
+
+def _same_val(a, b):
+    return a == b or (a != a and b != b)
+
+
+def sig_changed(before, after):
+    if len(before) != len(after):
+        return True
+    for sb, sa in zip(before, after):
+        if sb[0] != sa[0]:
+            return True
+        if not all(_same_val(x, y) for x, y in zip(sb[1:], sa[1:])):
+            return True
+    return False
 
 
 def compare(r_out, c_out):
@@ -185,74 +242,120 @@ def main():
 
     # Exactness: candidate vs the pinned ground-truth reference over several seeds.
     # Free inputs before chunked GPU compare so 7 GiB-tensor ops fit cleanly in 24 GB VRAM.
-    max_abs, err = 0.0, 0.0
+    max_abs, err, mutated = 0.0, 0.0, False
     for seed in CFG["seeds"]:
         r_model, c_model = build(ref, ref, seed), build(cand, ref, seed)
         inp = make_inputs(ref, seed)
         with _no_grad():
             r_out = r_model(*inp)
             del r_model
+            sig_before = None if mutated else inputs_sig(inp)
             c_out = c_model(*inp)
+            if not mutated and sig_changed(sig_before, inputs_sig(inp)):
+                mutated = True
             del c_model, inp
         _empty_cache()
-        a, e = compare(r_out, c_out)
-        max_abs, err = max(max_abs, a), max(err, e)
+        if mutated:
+            max_abs, err = INF, INF
+        else:
+            a, e = compare(r_out, c_out)
+            max_abs, err = max(max_abs, a), max(err, e)
         del r_out, c_out
         _empty_cache()
 
-    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Build fresh
-    # inputs once per round (not per iter) and adapt iters for slow >50 ms ops so every eval finishes
-    # well inside the timeout on L4/A10G GPUs.
+    # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Use fresh
+    # inputs per iter (<= 64 MiB) or alternating buffers (<= 512 MiB) to prevent input-pointer
+    # memoization while keeping >512 MiB ops safely within 24 GB VRAM.
     l2 = getattr(torch.cuda.get_device_properties(0), "L2_cache_size", 0)
     flush_bytes = max(CFG["flush_mib"] * MIB if CFG["flush_mib"] else 0, 4 * l2) or 256 * MIB
     flush_buf = torch.empty(flush_bytes // 4, dtype=torch.float32, device="cuda")
     b_model, c_model = build(base, ref, seed0), build(cand, ref, seed0)
     warm_inp = make_inputs(ref, seed0)
+    inp_nbytes = input_bytes(warm_inp)
     probe_ms = 1.0
     with _no_grad():
         for _ in range(CFG["warmup"]):
             probe_ms = time_ms(b_model, warm_inp, flush_buf)
+            sig_w = None if mutated else inputs_sig(warm_inp)
             _ = time_ms(c_model, warm_inp, flush_buf)
+            if not mutated and sig_changed(sig_w, inputs_sig(warm_inp)):
+                mutated = True
     del warm_inp
     _empty_cache()
     eff_iters = min(CFG["iters"], max(5, int(1500.0 / max(probe_ms, 0.1))))
     pairs, rep = [], 0
     with _no_grad():
         for rnd in range(CFG["rounds"]):
-            inp = make_inputs(ref, seed0 + 1000 + rnd)
-            for order in ("AB", "BA"):
+            if inp_nbytes <= FRESH_ITER_MAX_BYTES:
+                bufs = None
+            elif inp_nbytes <= ALT_BUF_MAX_BYTES:
+                bufs = [
+                    make_inputs(ref, seed0 + 1000 + rnd * 1000),
+                    make_inputs(ref, seed0 + 1000 + rnd * 1000 + 1),
+                ]
+            else:
+                bufs = [make_inputs(ref, seed0 + 1000 + rnd)]
+            for oi, order in enumerate(("AB", "BA")):
                 arms = (("base", b_model), ("cand", c_model))
                 if order == "BA":
                     arms = arms[::-1]
                 samples = {"base": [], "cand": []}
-                for _ in range(eff_iters):
+                ring = []
+                ring_cap = (
+                    min(eff_iters, max(2, ALT_BUF_MAX_BYTES // max(inp_nbytes, 1)))
+                    if bufs is None
+                    else 0
+                )
+                for it in range(eff_iters):
                     rep += 1
+                    if bufs is None:
+                        if len(ring) >= ring_cap:
+                            ring.pop(0)
+                        inp = make_inputs(ref, seed0 + 1000 + rnd * 10000 + oi * 1000 + it)
+                        ring.append(inp)
+                    else:
+                        inp = bufs[it % len(bufs)]
                     for name, model in arms:
                         samples[name].append(time_ms(model, inp, flush_buf))
+                del ring
                 pairs.append({"order": order, "base_ms": _median(samples["base"]), "cand_ms": _median(samples["cand"])})
-            del inp
+            del bufs
             _empty_cache()
 
     # Post-timing exactness on a brand-new unseen seed: catches outputs cached during warmup/timing.
+    # Run r_model BEFORE c_model and snapshot input signatures so in-place mutation cannot hide.
     del b_model, flush_buf
     _empty_cache()
     post_seed = seed0 + 9999
     with _no_grad():
         r_model = build(ref, ref, seed0)
         inp = make_inputs(ref, post_seed)
-        c_out = c_model(*inp)
-        del c_model
         r_out = r_model(*inp)
-        del r_model, inp
+        del r_model
+        sig_before = None if mutated else inputs_sig(inp)
+        c_out = c_model(*inp)
+        if not mutated and sig_changed(sig_before, inputs_sig(inp)):
+            mutated = True
+        del c_model, inp
     _empty_cache()
-    a, e = compare(r_out, c_out)
-    max_abs, err = max(max_abs, a), max(err, e)
+    if mutated:
+        max_abs, err = INF, INF
+    else:
+        a, e = compare(r_out, c_out)
+        max_abs, err = max(max_abs, a), max(err, e)
+    del r_out, c_out
+    _empty_cache()
+
+    ex_out = {"max_abs_err": max_abs, "rel_err": err}
+    if mutated:
+        ex_out["mutated_input"] = True
+        ex_out["reason"] = "candidate mutated input tensor in-place"
 
     with _open(job["result_path"], "w") as fh:
         fh.write(_dumps({
             "nonce": job["nonce"],
             "pairs": pairs,
-            "exactness": {"max_abs_err": max_abs, "rel_err": err},
+            "exactness": ex_out,
             "peak_mem_mib": peaks,
             "gpu_name": gpu_name,
             "timed_reps": rep,
@@ -473,7 +576,11 @@ class KernelBenchAdapter(BenchmarkAdapter):
         # rel_err is the allclose-equivalent ratio (see HARNESS_TEMPLATE.compare); max_abs_err is
         # informational only, since gating it on atol would fail correct large-magnitude outputs.
         exactness = check_exactness(rel_err=ex.get("rel_err"))
-        exactness = exactness.model_copy(update={"max_abs_err": ex.get("max_abs_err")})
+        updates: dict[str, Any] = {"max_abs_err": ex.get("max_abs_err")}
+        if ex.get("mutated_input"):
+            updates["passed"] = False
+            updates["reason"] = str(ex.get("reason") or "candidate mutated input tensor in-place")
+        exactness = exactness.model_copy(update=updates)
         peaks = result.get("peak_mem_mib")
         memory = (
             check_memory_gate({"0": float(peaks["base"])}, {"0": float(peaks["cand"])}) if peaks else None

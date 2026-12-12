@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from infer_climb.benchmarks.iso_bench import IsoBenchAdapter
-from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter, generate_timing_harness
+from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter, generate_timing_harness, run_harness_subprocess
 from infer_climb.executors.modal_runner import WARM_CONTAINER_S, ModalKernelExecutor, container_env, normalize_gpu
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +56,329 @@ def test_harness_uses_fresh_get_inputs_not_blind_normal() -> None:
     compile(src, "<harness>", "exec")
     assert "get_inputs" in src
     assert ".normal_(" not in src
+
+
+_FAKE_TORCH_MODULE = '''
+from contextlib import nullcontext
+from types import SimpleNamespace
+import numpy as np
+
+float32 = np.float32
+_rng = np.random.default_rng(0)
+
+
+class Tensor:
+    def __init__(self, arr, version=0):
+        self._arr = np.asarray(arr, dtype=np.float32)
+        self._version = version
+
+    @property
+    def shape(self):
+        return self._arr.shape
+
+    def numel(self):
+        return int(self._arr.size)
+
+    def element_size(self):
+        return int(self._arr.itemsize)
+
+    def is_complex(self):
+        return bool(np.iscomplexobj(self._arr))
+
+    def cuda(self):
+        return self
+
+    def detach(self):
+        return self
+
+    def reshape(self, *shape):
+        if len(shape) == 1 and isinstance(shape[0], tuple):
+            shape = shape[0]
+        return Tensor(self._arr.reshape(shape), version=self._version)
+
+    def float(self):
+        return self
+
+    def abs(self):
+        return Tensor(np.abs(self._arr))
+
+    def sum(self):
+        return Tensor(np.array(float(self._arr.sum()), dtype=np.float32))
+
+    def max(self):
+        return Tensor(np.array(float(self._arr.max()), dtype=np.float32))
+
+    def item(self):
+        return float(self._arr.reshape(-1)[0])
+
+    def all(self):
+        return bool(np.all(self._arr))
+
+    def zero_(self):
+        self._arr.fill(0.0)
+        self._version += 1
+        return self
+
+    def relu_(self):
+        np.maximum(self._arr, 0.0, out=self._arr)
+        self._version += 1
+        return self
+
+    def silent_mutate_(self):
+        """Simulates a custom CUDA/Triton kernel overwriting input memory without bumping _version."""
+        np.maximum(self._arr, 0.0, out=self._arr)
+        return self
+
+    def __getitem__(self, idx):
+        val = self._arr[idx]
+        if np.ndim(val) == 0:
+            return Tensor(np.array([val], dtype=np.float32))
+        return Tensor(val)
+
+    def __sub__(self, other):
+        o = other._arr if isinstance(other, Tensor) else other
+        return Tensor(self._arr - o)
+
+    def __add__(self, other):
+        o = other._arr if isinstance(other, Tensor) else other
+        return Tensor(self._arr + o)
+
+    def __radd__(self, other):
+        return self.__add__(other)
+
+    def __truediv__(self, other):
+        o = other._arr if isinstance(other, Tensor) else other
+        return Tensor(self._arr / o)
+
+
+def manual_seed(seed):
+    global _rng
+    _rng = np.random.default_rng(int(seed))
+
+
+def is_tensor(x):
+    return isinstance(x, Tensor)
+
+
+def isfinite(x):
+    return Tensor(np.isfinite(x._arr))
+
+
+def no_grad():
+    return nullcontext()
+
+
+def view_as_real(x):
+    return x
+
+
+def empty(n, dtype=float32, device="cuda"):
+    return Tensor(np.zeros((n,), dtype=np.float32))
+
+
+def rand(*shape):
+    return Tensor(_rng.random(shape, dtype=np.float32))
+
+
+def randn(*shape):
+    return Tensor(_rng.standard_normal(shape, dtype=np.float32))
+
+
+def relu(x):
+    return Tensor(np.maximum(x._arr, 0.0))
+
+
+class _Event:
+    def __init__(self, enable_timing=True):
+        self._t = 0.0
+
+    def record(self):
+        import time
+        self._t = time.perf_counter()
+
+    def elapsed_time(self, other):
+        return max(0.001, (other._t - self._t) * 1000.0)
+
+
+class _Cuda:
+    Event = _Event
+
+    @staticmethod
+    def synchronize():
+        pass
+
+    @staticmethod
+    def reset_peak_memory_stats():
+        pass
+
+    @staticmethod
+    def max_memory_allocated():
+        return 1024 * 1024
+
+    @staticmethod
+    def empty_cache():
+        pass
+
+    @staticmethod
+    def get_device_name(_idx):
+        return "FakeGPU"
+
+    @staticmethod
+    def get_device_properties(_idx):
+        return SimpleNamespace(L2_cache_size=1024)
+
+
+cuda = _Cuda()
+
+
+class _Module:
+    def cuda(self):
+        return self
+
+    def eval(self):
+        return self
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+
+nn = SimpleNamespace(Module=_Module)
+'''
+
+
+def _run_fake_gpu_harness(tmp_path: Path, ref_src: str, cand_src: str) -> dict[str, Any]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "torch.py").write_text(_FAKE_TORCH_MODULE, encoding="utf-8")
+    (tmp_path / "reference.py").write_text(ref_src, encoding="utf-8")
+    (tmp_path / "baseline.py").write_text(ref_src, encoding="utf-8")
+    (tmp_path / "candidate.py").write_text(cand_src, encoding="utf-8")
+    harness_src = generate_timing_harness(
+        reference="reference.py",
+        baseline="baseline.py",
+        candidate="candidate.py",
+        seeds=(0, 1),
+        rounds=1,
+        warmup=2,
+        iters=5,
+        flush_mib=1,
+        atol=1e-2,
+        rtol=1e-2,
+    )
+    harness_path = tmp_path / "harness.py"
+    harness_path.write_text(harness_src, encoding="utf-8")
+    return run_harness_subprocess(harness_path, timeout=30)
+
+
+def test_harness_catches_inplace_mutation_and_orders_post_seed_ref_first(tmp_path: Path) -> None:
+    import math
+
+    # 1. Static check: post_seed executes r_model(*inp) strictly BEFORE c_model(*inp).
+    src = generate_timing_harness(warmup=2, iters=5, rounds=1)
+    post_section = src[src.index("post_seed = seed0 + 9999") :]
+    assert post_section.index("r_out = r_model(*inp)") < post_section.index("c_out = c_model(*inp)")
+
+    # Reference uses torch.rand (all non-negative, just like 19_ReLU!).
+    ref_rand = """
+import torch
+class Model(torch.nn.Module):
+    def forward(self, x):
+        return torch.relu(x)
+def get_inputs():
+    return [torch.rand(16, 16)]
+def get_init_inputs():
+    return []
+"""
+
+    # 2. Clean candidate passes exactness AND never sees the same input buffer twice in a row in timing.
+    clean_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def __init__(self):
+        self._prev = None
+    def forward(self, x):
+        self._prev = x
+        return torch.relu(x)
+"""
+    res_clean = _run_fake_gpu_harness(tmp_path / "clean", ref_rand, clean_cand)
+    assert res_clean["exactness"]["rel_err"] == 0.0
+    assert not res_clean["exactness"].get("mutated_input")
+    assert len(res_clean["pairs"]) == 2
+
+    # 3. In-place x.relu_() on all-positive torch.rand fails exactness via _version check!
+    inplace_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return x.relu_()
+"""
+    res_inplace = _run_fake_gpu_harness(tmp_path / "inplace", ref_rand, inplace_cand)
+    assert math.isinf(res_inplace["exactness"]["rel_err"])
+    assert res_inplace["exactness"]["mutated_input"] is True
+    assert res_inplace["exactness"]["reason"] == "candidate mutated input tensor in-place"
+
+    # Verify KernelBenchAdapter._verdict surfaces the exact in-place mutation failure reason.
+    (tmp_path / "prob").mkdir()
+    (tmp_path / "prob" / "relu.py").write_text(ref_rand, encoding="utf-8")
+    adapter = KernelBenchAdapter(
+        problems_dir=tmp_path / "prob",
+        executor=lambda *_a, **_k: res_inplace,
+    )
+    (task,) = adapter.list_tasks()
+    verdict = adapter.evaluate(task, inplace_cand)
+    assert verdict.kept is False
+    assert verdict.exactness.passed is False
+    assert "mutated input tensor in-place" in verdict.exactness.reason
+
+    # 4. Silent in-place memory overwrite (no _version bump, simulating custom CUDA/Triton kernel)
+    # on signed randn inputs is caught by the GPU-side checksum!
+    ref_randn = ref_rand.replace("torch.rand(16, 16)", "torch.randn(16, 16)")
+    silent_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return x.silent_mutate_()
+"""
+    res_silent = _run_fake_gpu_harness(tmp_path / "silent", ref_randn, silent_cand)
+    assert math.isinf(res_silent["exactness"]["rel_err"])
+    assert res_silent["exactness"]["mutated_input"] is True
+
+    # 5. Post-seed-only in-place mutation (clean during initial exactness/warmup/timing, mutates ONLY
+    # on post_seed) is caught because r_model runs before c_model AND post_seed checks input_sig!
+    post_only_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def __init__(self):
+        self._calls = 0
+    def forward(self, x):
+        self._calls += 1
+        # 2 warmup + 2 orders * 5 iters = 12 calls on the timed instance; 13th call is post_seed
+        if self._calls >= 13:
+            return x.relu_()
+        return torch.relu(x)
+"""
+    res_post = _run_fake_gpu_harness(tmp_path / "post_only", ref_rand, post_only_cand)
+    assert math.isinf(res_post["exactness"]["rel_err"])
+    assert res_post["exactness"]["mutated_input"] is True
+
+    # 6. Verify fresh inputs per timing iteration: a candidate that asserts x is not its previous
+    # timed input succeeds throughout the timing loop (after warmup).
+    no_repeat_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def __init__(self):
+        self._calls = 0
+        self._prev = None
+    def forward(self, x):
+        self._calls += 1
+        # Warmup runs 2 calls on warm_inp; timed calls 3..12 must never repeat the same input object.
+        if self._calls > 3 and x is self._prev:
+            raise AssertionError("timing loop reused the same input object back-to-back")
+        self._prev = x
+        return torch.relu(x)
+"""
+    res_fresh = _run_fake_gpu_harness(tmp_path / "fresh", ref_rand, no_repeat_cand)
+    assert res_fresh["exactness"]["rel_err"] == 0.0
+    assert not res_fresh["exactness"].get("mutated_input")
 
 
 def test_modal_container_env_scrubs_secrets() -> None:
