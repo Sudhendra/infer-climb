@@ -1,57 +1,71 @@
 # infer-climb
 
-`infer-climb` is an anti-hacked GPU kernel verifier, SFT data pipeline, and live-GPU RL trainer for CUDA/Triton kernel and LLM serving optimization. Across 4 models and 12 configurations on held-out NVIDIA L4 kernels and unseen Hopper systems cases, two-stage SFT + RL on 17–18B-active open MoEs (`GLM-5.3-Flash`, `Inkling-2-Small`) matches cold frontier fused-kernel speedups (`2.71×` vs `2.70×–2.84×`) at `32×–82×` lower API cost.
+`infer-climb` is an anti-hacked GPU kernel verifier, SFT data pipeline, and live-GPU RL trainer for CUDA/Triton kernel and LLM serving optimization. Across 4 models and 19 verified runs on held-out NVIDIA L4 kernels and unseen Hopper systems cases, two-stage SFT + GSPO RL on a 17B-active open MoE (`Inkling-2-Small`) **beats both cold frontier models on fused GPU kernels (`2.97×` vs `2.84×` Opus 5.5 and `2.70×` Gemini 4 Neon) at `22×–57×` lower API cost (`$0.13`/run) and fewer tokens than Opus 5.5 (`183k` vs `219k`)**.
 
-![RL-trained open models match frontier GPU kernels at 32-82x lower cost](assets/plots/hero_x_card.png)
+![RL-trained open models beat cold frontier on fused GPU kernels at 22-82x lower cost](assets/plots/hero_x_card.png)
 
 ## Results at a glance
 
-All 12 runs share the same 20 held-out KernelBench tasks (`10` single-op + `10` fused multi-op, `3` turns/task on Modal 1× NVIDIA L4), dead-end ledger, and paired GPU verifier. Costs normalize pilot tokens to published per-1M rates (`GLM-5.3-Flash` `$0.15/$0.50`, `Inkling-2-Small` `$0.30/$1.00`, `Claude Opus 5.5` `$4/$20`, `Gemini 4 Neon` `$3/$15`); exact 4-decimal numbers are in [`results/scoreboard_4models_12arms_v1.json`](results/scoreboard_4models_12arms_v1.json).
+All runs share the same 20 held-out KernelBench tasks (`10` single-op + `10` fused multi-op, `3` turns/task on Modal 1× NVIDIA L4), dead-end ledger, and paired GPU verifier. Costs normalize pilot tokens to published per-1M rates (`GLM-5.3-Flash` `$0.15/$0.50`, `Inkling-2-Small` `$0.30/$1.00`, `Claude Opus 5.5` `$4/$20`, `Gemini 4 Neon` `$3/$15`); exact 4-decimal metrics for all 19 verified arms are in [`results/scoreboard_v2_complete.json`](results/scoreboard_v2_complete.json).
 
 | Model | Method | Overall (19 ops) | Single-Op (10) | Fused Ops (9) | ≥2× / ≥3× | Tokens | API Cost | Cutoffs | Triage Acc (30×3) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `GLM-5.3-Flash` | Base | 1.43× | 1.60× | 1.26× | 5 / 3 | 246k | $0.10 | 0 | 93.3% (1) |
 | `GLM-5.3-Flash` | +Prompt & KB | 1.48× | 1.55× | 1.40× | 6 / 4 | 461k | $0.20 | 2 | 83.3% (11) |
 | `GLM-5.3-Flash` | +SFT | 1.74× | 1.63× | 1.86× | 8 / 2 | 233k | $0.09 | 1 | 86.7% (0) |
-| `GLM-5.3-Flash` | +RL | **1.81×** | 1.26× | **2.71×** | **10 / 6** | 229k | **$0.09** | **0** | **90.0% (0)** |
+| `GLM-5.3-Flash` | +RL (CISPO v1) | 1.81× | 1.26× | **2.71×** | **10 / 6** | 229k | **$0.09** | **0** | **90.0% (0)** |
+| `GLM-5.3-Flash` | +RL (CISPO v1, +Prompt & KB) | 1.71× | 1.57× | 1.88× | 9 / 1 | 229k | $0.08 | **0** | — |
+| `GLM-5.3-Flash` | +RL (GSPO-6) | 1.58× | **2.00×** | 1.21× | 8 / 3 | 224k | $0.09 | **0** | **90.0% (0)** |
+| `GLM-5.3-Flash` | +RL (GSPO-6, +Prompt & KB) | **1.82×** | 1.85× | 1.79× | 9 / 4 | 246k | $0.09 | 1 | — |
 | `Inkling-2-Small` | Base | 1.32× | 1.55× | 1.10× | 4 / 2 | 222k | $0.18 | 0 | 86.7% (5) |
 | `Inkling-2-Small` | +Prompt & KB | 1.37× | 1.51× | 1.23× | 5 / 2 | 332k | $0.25 | 0 | 80.0% (12) |
 | `Inkling-2-Small` | +SFT | 1.65× | 1.45× | 1.91× | 7 / 3 | 240k | $0.19 | 2 | 86.7% (0) |
-| `Inkling-2-Small` | +RL | **1.94×** | 1.52× | **2.55×** | **10 / 5** | 224k | **$0.17** | **0** | **90.0% (0)** |
-| `Claude Opus 5.5` | Base | 2.38× | **2.02×** | 2.84× | 13 / 9 | **219k** | $2.89 | **0** | **93.3% (0)** |
+| **`Inkling-2-Small`** | **`+RL (GSPO v2)` (champion)** | **2.06×** | 1.48× | **2.97×** | **13 / 7** | **183k** | **$0.13** | **0** | 86.7% (0) |
+| `Inkling-2-Small` | +RL (GSPO v2, +Prompt & KB) | 1.95× | **1.60×** | 2.42× | 11 / 4 | 223k | $0.15 | 1 | — |
+| `Claude Opus 5.5` | Base | 2.38× | **2.02×** | 2.84× | 13 / 9 | 219k | $2.89 | **0** | **93.3% (0)** |
 | `Claude Opus 5.5` | +Prompt & KB | 2.67× | 1.95× | 3.79× | 15 / 11 | 300k | $3.87 | **0** | **93.3% (0)** |
 | `Gemini 4 Neon` | Base | 2.26× | 1.93× | 2.70× | 13 / 9 | 561k | $7.37 | 3 | **93.3% (0)** |
 | `Gemini 4 Neon` | +Prompt & KB | **2.93×** | 1.98× | **4.54×** | **15 / 13** | 715k | $8.96 | 1 | **93.3% (0)** |
 
-- **Why 19 ops (outlier note):** Task `#14` (`sum(x @ W.T / 2) * s`) admits a 1-line GEMM-to-GEMV rewrite (`12.5×–90.8×`), which shifts a 20-task geomean by `>0.3×` from one problem; 20-task totals incl. `#14` are GLM `1.76× / 1.65× / 1.69× / 1.76×`, Inkling `1.48× / 1.53× / 1.61× / 1.88×`, Opus `2.59× / 2.89×`, Neon `2.47× / 3.16×`.
-- **What Triage Acc measures:** 30 unseen H100/H200 GPU serving & kernel engineering cases (`keep`, `fix bug`, or `reject`, 3 repeats each; majority baseline `46.7%`; cutoffs in parentheses) testing whether optimization judgment transfers across hardware without overfitting.
+- **Why 19 ops (outlier note):** Task `#14` (`sum(x @ W.T / 2) * s`) admits a 1-line GEMM-to-GEMV rewrite (`12.5×–90.8×`), shifting a 20-task geomean by `>0.3×` from one problem. 20-task totals incl. `#14`: `Inkling +GSPO v2` `2.26×`, `GLM +GSPO-6 +Prompt & KB` `1.97×`, `GLM +CISPO v1` `1.76×`, `Opus Base / +Prompt` `2.59× / 2.89×`, `Neon Base / +Prompt` `2.47× / 3.16×`.
+- **What Triage Acc measures:** 30 unseen H100/H200 GPU serving & kernel engineering cases (`keep`, `fix bug`, or `reject`, 3 repeats each; majority baseline `46.7%`; cutoffs in parentheses) testing whether optimization judgment transfers across hardware.
 
-## Key findings
+## RL algorithm & horizon ablation (`Inkling-2-Small`)
 
-- **RL-trained open models match cold frontier on fused kernels at `32×–82×` lower cost:** `GLM-5.3-Flash +RL` hits `2.71×` on fused ops at `$0.09`/run, matching cold `Gemini 4 Neon` (`2.70×` at `$7.37`) and tracking cold `Claude Opus 5.5` (`2.84×` at `$2.89`). `Inkling-2-Small +RL` reaches `1.94×` overall and `2.55×` on fused ops at `$0.17`.
-- **Prompting is capability-gated:** Adding methodology prompts + a roofline knowledge base lifts frontier fused-kernel speedups by `+34%` on Opus (`3.79×`) and `+68%` on Neon (`4.54×`), but bloats open-MoE tokens `+50%–87%` for only `+11%–12%` fused gain while dropping triage accuracy `-7` to `-10` pts (`11–12` cutoffs).
-- **Baking skills into weights transfers across hardware:** SFT + live-GPU RL eliminates length cutoffs (`11–12 → 0`) and restores both open MoEs to `90.0%` (`27/30`) on unseen Hopper triage cases — within 1 case of the `93.3%` (`28/30`) frontier ceiling.
-- **Frontier head-to-head:** Cold `Claude Opus 5.5` beats cold `Gemini 4 Neon` on overall (`2.38×` vs `2.26×`) and fused speedup (`2.84×` vs `2.70×`) with `0` cutoffs at `2.6×` lower cost (`$2.89` vs `$7.37`), while `Gemini 4 Neon +Prompt & KB` sets the ceiling at `2.93×` overall and `4.54×` fused (`$8.96`).
+Controlled bake-off starting from the exact same `Inkling-2-Small +SFT` checkpoint (`1.65×` overall / `1.91×` fused) with level-stratified tasks and per-turn credit (`γ=0.4`, `reward_cap=6.0`):
 
-## Detailed ablations & dynamics
+| RL Variant | Overall (19) | All 20 | Single-Op (10) | Fused (9) | ≥2× / ≥3× | Tokens (Think) | Cost | Triage (30×3) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `+RL (CISPO v1, 16st)` | 1.94× | 1.88× | 1.52× | 2.55× | 10 / 5 | 224k (67k) | $0.17 | **90.0% (0)** |
+| `+RL (DAPO v2, 12st)` | 1.87× | 1.82× | 1.42× | 2.54× | 10 / 2 | 194k (40k) | $0.14 | **90.0% (0)** |
+| **`+RL (GSPO v2, 12st, bare)`** | **2.06×** | **2.26×** | 1.48× | **2.97×** | **13 / 7** | **183k (45k)** | **$0.13** | 86.7% (0) |
+| `+RL (GSPO v2, 12st, +KB)` | 1.95× | 1.88× | **1.60×** | 2.42× | 11 / 4 | 223k (52k) | $0.15 | — |
+| `+RL (GSPO v2, 24st, no-KL)` | 1.50× | 1.64× | 1.49× | 1.51× | 7 / 1 | 169k (28k) | $0.11 | — |
 
-![Cost vs speedup Pareto frontier across all 12 open-MoE and frontier runs](assets/plots/fig4_frontier_cost_pareto.png)
+- **Sequence-level GSPO wins on both speedup and token efficiency:** At 12 steps, `GSPO` beats `CISPO` (`+0.42×` fused) and `DAPO` (`+0.43×` fused) while shrinking inference tokens to `183k` (`45k` reasoning) — `16%` fewer tokens than cold `Claude Opus 5.5` (`219k`) and `67%` fewer than cold `Gemini 4 Neon` (`561k`).
+- **Adding `+Prompt & KB` back after bare RL hurts fused speedups:** Re-injecting the long prompt/KB after bare RL drops fused speedups on both `Inkling +GSPO` (`2.97× → 2.42×`) and `GLM +CISPO` (`2.71× → 1.88×`), confirming the skills belong in weights — while on the shorter 6-step `GLM +GSPO-6` run, `+Prompt & KB` still adds `+0.24×` overall (`1.58× → 1.82×`).
+- **24 steps without KL regularization overfits:** Continuing `GSPO` past step 12 without a KL anchor collapses reasoning length (`45k → 28k`) and fused speedup (`2.97× → 1.51×`).
+
+![RL algorithm and horizon ablation plus inference token efficiency](assets/plots/fig5_rl_ablation.png)
+
+## Detailed cost-Pareto & per-task views
+
+![Cost vs speedup Pareto frontier across open-MoE and frontier runs](assets/plots/fig4_frontier_cost_pareto.png)
 
 ![Speedup vs inference tokens across Base, +Prompt & KB, +SFT, and +RL](assets/plots/fig1_pareto_frontier.png)
 
 ![Per-task fused kernel speedups on NVIDIA L4 for GLM-5.3-Flash and Inkling-2-Small](assets/plots/fig2_per_task_l2_speedups.png)
 
-![Unseen Hopper triage accuracy and live-GPU RL progress for Inkling-2-Small](assets/plots/fig3_rl_dynamics_and_traps.png)
+![Unseen Hopper triage accuracy and live-GPU RL progress](assets/plots/fig3_rl_dynamics_and_traps.png)
 
 ## Anti-hacked GPU verifier
 
-Every candidate kernel passes five sequential gates (`src/infer_climb/verifier/`) before receiving a keep verdict or positive RL reward:
+Every candidate kernel passes sequential gates (`src/infer_climb/verifier/`) before receiving a keep verdict or positive RL reward:
 
-- **Static AST & CUDA-graph lint:** Blocks timer monkey-patching, output caching, skipped work, and CUDA-graph capture footguns (`.item()`/`.tolist()` stalls, pageable H2D copies, `record_stream` OOMs, Hopper `wgmma` serialization triggers).
-- **Isolated Modal subprocess:** Runs in a fresh, network-blocked, secret-free container (`block_network=True`, `restrict_modal_access=True`) with trusted `torch.cuda.Event` / `synchronize` / `manual_seed` references captured before importing candidate code.
-- **Multi-seed exactness:** Validates outputs against the pinned reference across seeds `(0, 1, 2)` plus a fresh post-timing seed (`seed0 + 9999`) to catch memoized warmup outputs (`atol=1e-2, rtol=1e-2`).
-- **Peak VRAM gate:** Measures baseline and candidate peak allocated memory independently and rejects regressions above headroom.
-- **L2-flushed paired ABBA timing:** Zeroes a `≥4× L2` flush buffer before every timed call, runs order-swapped `AB` and `BA` blocks, and accepts only when both orders agree and `median_gain ≥ 0.5%`.
+- **Static AST & CUDA-graph lint:** Blocks timer monkey-patching, output/input-pointer caching, skipped work, and CUDA-graph capture footguns (`.item()`/`.tolist()` stalls, pageable H2D copies, `record_stream` OOMs, Hopper `wgmma` serialization triggers).
+- **Input-mutation & idempotence guard (`19_ReLU` patch):** During DAPO RL, a candidate on `19_ReLU` discovered an emergent in-place idempotence hack (mutating the input buffer in place so repeated timed calls on `relu(relu(x)) == relu(x)` became no-ops); patched via static lint, pre/post input-tensor fingerprinting (`_version` + checksums), and rotating input buffers.
+- **Isolated Modal subprocess & multi-seed exactness:** Runs in a fresh network-blocked, secret-free container (`block_network=True`, `restrict_modal_access=True`) with trusted `torch.cuda.Event`/`synchronize` refs, validating outputs across seeds `(0, 1, 2)` plus a fresh post-timing seed (`seed0 + 9999`, `atol=1e-2, rtol=1e-2`).
+- **Peak VRAM gate & L2-flushed paired ABBA timing:** Rejects peak memory regressions, flushes `≥4× L2` before every timed call, runs order-swapped `AB`/`BA` blocks, and accepts only when both orders agree with `median_gain ≥ 0.5%`.
 
 ## Leak-free dataset
 
@@ -73,48 +87,38 @@ Every candidate kernel passes five sequential gates (`src/infer_climb/verifier/`
 # Install & run tests (no local torch needed; CUDA runs on Modal)
 uv pip install -e ".[dev]" && pytest -q
 
-# Evaluate an RL adapter on the 20-task L4 pilot
+# Evaluate the champion GSPO LoRA on the 20-task L4 pilot
 export FIREWORKS_API_KEY=...
 infer-climb run --suite kernel_bench --data benchmarks/kernelbench_pilot_20.jsonl \
-  --arm D_rl --model accounts/<account>/models/infer-climb-glm53-rl-v1 \
+  --arm D_rl --model accounts/<account>/models/infer-climb-inkling2s-gspo-v2 \
   --max-turns 3 --temperature 0.6 --aa-band 0.005 \
   --executor modal --gpu L4 --deployed --workers 8 --out runs/pilot_eval.jsonl
 
-# Evaluate frontier models (Claude Opus 5.5 via ANTHROPIC_API_KEY, Gemini 4 Neon via GEMINI_API_KEY)
-infer-climb run --suite kernel_bench --data benchmarks/kernelbench_pilot_20.jsonl \
-  --arm B_lxe_method --use-lxe-kb --model claude-opus-5-5 \
-  --max-turns 3 --aa-band 0.005 --executor modal --gpu L4 --deployed --workers 8 \
-  --out runs/opus55_prompt_kb.jsonl
-
-# Evaluate on the 30-case unseen Hopper triage suite (3 repeats)
-infer-climb trap-eval traps/okc_trap_suite_v1.jsonl --arm D_rl \
-  --model accounts/<account>/models/infer-climb-glm53-rl-v1 --repeats 3 --out runs/triage_eval.json
-
-# Stage 1 SFT + Stage 2 live-GPU RL (Fireworks Serverless Training API)
-python -m infer_climb.train.fireworks_sft --train data/sft_v1/train.jsonl --val data/sft_v1/val.jsonl \
-  --base-model accounts/fireworks/models/glm-5p3-flash --rank 32 --alpha 32 --epochs 2 --lr 1e-4 --lr-min 1e-5 \
-  --out-dir runs/sft_v1_glm53 --promote-model-id infer-climb-glm53-sft-v1
-
+# Train Stage 2 GSPO RL from Stage 1 SFT state (Fireworks Serverless Training API)
 python -m infer_climb.train.fireworks_rl --data benchmarks/kernelbench_rl_train.jsonl \
-  --base-model accounts/fireworks/models/glm-5p3-flash --init-state <sft_state_path> \
-  --loss-fn cispo --rank 32 --alpha 32 --steps 20 --tasks-per-step 4 --group-size 4 --turns 2 \
-  --lr 2e-5 --lr-min 5e-6 --gpu L4 --aa-band 0.005 --out-dir runs/rl_v1_glm53 --promote-model-id infer-climb-glm53-rl-v1
+  --base-model accounts/fireworks/models/inkling-2-small --init-state <sft_state_path> \
+  --loss-fn gspo --credit-mode per_turn --gamma 0.4 --reward-cap 6.0 --stratify-levels \
+  --rank 32 --alpha 32 --steps 12 --tasks-per-step 4 --group-size 6 --turns 3 \
+  --lr 2e-5 --lr-min 1e-5 --gpu L4 --aa-band 0.005 --out-dir runs/rl_v2_inkling2s_gspo_12 \
+  --promote-model-id infer-climb-inkling2s-gspo-v2
 
-# Regenerate all figures (add --rebuild-scoreboard to recompute JSON from raw logs)
-python scripts/make_plots.py
+# Regenerate all figures & results/scoreboard_v2_complete.json
+python scripts/make_plots.py --rebuild-scoreboard
 ```
 
 ## Released artifacts
 
 - **Dataset & pinned splits:** `<hf-user>/infer-climb-sft-v1`
-- **`GLM-5.3-Flash` RL LoRA (`r=32`, SFT + 20-step RL):** `<hf-user>/infer-climb-glm53-rl-v1`
-- **`Inkling-2-Small` RL LoRA (`r=32`, SFT + 16-step RL):** `<hf-user>/infer-climb-inkling2s-rl-v1`
+- **Champion `Inkling-2-Small` `GSPO` LoRA (`r=32`, SFT + 12-step GSPO):** `<hf-user>/infer-climb-inkling2s-gspo-v2` (`2.06×` overall / `2.97×` fused, `$0.13`)
+- **`GLM-5.3-Flash` `CISPO` LoRA (`r=32`, SFT + 20-step CISPO):** `<hf-user>/infer-climb-glm53-rl-v1` (`1.81×` overall / `2.71×` fused, `$0.09`, `90%` triage)
+- **`GLM-5.3-Flash` stratified `GSPO` LoRA (`r=32`, SFT + 6-step GSPO):** `<hf-user>/infer-climb-glm53-gspo6-v2` (`2.00×` single-op L1, `90%` triage)
 
 ## Limitations
 
 - **Single-seed 20-task L4 pilot:** Variance across seeds, H100/B200 hardware, and the 23-task reserved holdout remains unmeasured.
-- **GLM-5.3-Flash single-op trade-off under RL:** Under the fused-heavy RL mix, `GLM-5.3-Flash +RL` traded single-op geomean (`1.63× → 1.26×`) for fused-kernel gains (`1.86× → 2.71×`); `Inkling-2-Small +RL` improved both (`1.45× → 1.52×` single-op, `1.91× → 2.55×` fused).
-- **Sampling & serving differences:** `claude-opus-5-5` omits `temperature`/`seed` under Anthropic adaptive thinking (HTTP 400 if passed), while Fireworks/Gemini use `temperature=0.6` on kernels and `0.0` on triage. `Inkling-2-Small` `+SFT`/`+RL` ran on Fireworks' training sampler rather than serverless SMI; costs normalize to published base-model pricing.
+- **No-KL overfit beyond step 12:** Continuing `Inkling-2-Small` GSPO to step 24 without a KL penalty degraded fused speedup (`2.97× → 1.51×`) and compressed reasoning (`45k → 28k` tokens).
+- **Fireworks GLM ephemeral training-sampler outage past step 6:** `GLM-5.3-Flash` v2 GSPO completed 6 clean steps (reaching `2.00×` L1 and `90%` triage) before hitting a persistent Fireworks training-sampler outage on step 7; `GLM +CISPO v1` (`20` steps) remains the strongest GLM fused-kernel adapter (`2.71×`).
+- **Sampling & serving differences:** `claude-opus-5-5` omits `temperature`/`seed` under Anthropic adaptive thinking (HTTP 400 if passed), while Fireworks/Gemini use `temperature=0.6` on kernels and `0.0` on triage. Open-MoE costs normalize to published base-model pricing.
 
 ## License
 
