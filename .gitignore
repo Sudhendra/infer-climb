@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
 .venv/
 dist/
 *.egg-info/
@@ -8,6 +9,8 @@ dist/
 /runs/
 /data/
 /release/
+/artifacts/
+/paper/
 
 env
 .env

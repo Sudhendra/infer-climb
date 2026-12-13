@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "infer-climb"
 version = "0.1.0"
-description = "Noise-aware, anti-hacked multi-turn hill-climbing harness and verifier for LLM inference & GPU kernel optimization (ISO-Bench, KernelBench/FlashInfer-Bench, lxe/inference-optimization)"
+description = "Anti-hacked live-GPU verifier, leak-free SFT data pipeline, and multi-turn GSPO/CISPO/DAPO RL trainer for CUDA/Triton kernel and LLM serving optimization"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
@@ -15,6 +15,11 @@ dependencies = [
   "typer>=0.12",
   "rich>=13.7",
 ]
+
+[project.urls]
+Repository = "https://github.com/Sudhendra/infer-climb"
+Model = "https://huggingface.co/Sudhendra/infer-climb-inkling2s-v4-ceiling"
+Dataset = "https://huggingface.co/datasets/Sudhendra/infer-climb-sft-v1"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
