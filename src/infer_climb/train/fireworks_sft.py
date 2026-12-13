@@ -22,6 +22,7 @@ import math
 import os
 import random
 import time
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,58 @@ from infer_climb.train.fireworks_smoke import (
 )
 
 
+def get_provider_types(provider: str) -> Any:
+    """Return the SDK types module (``fireworks.training.sdk`` or ``tinker.types``) for ``provider``."""
+    if provider == "fireworks":
+        return sdk
+    if provider == "tinker":
+        import tinker.types as tinker_types
+
+        return tinker_types
+    raise ValueError(f"Unsupported provider {provider!r}; expected 'fireworks' or 'tinker'")
+
+
+def close_provider_service(svc: Any, provider: str, *, errored: bool = False) -> None:
+    """Close a Fireworks or Tinker ServiceClient cleanly."""
+    if svc is None or not hasattr(svc, "close"):
+        return
+    if provider == "tinker":
+        status = "errored" if errored else "success"
+        res = svc.close(status)
+        if hasattr(res, "result"):
+            res.result()
+    else:
+        svc.close()
+
+
+def _batch_response_tokens(batch: Sequence[Any]) -> float:
+    total = 0.0
+    for d in batch:
+        inputs = getattr(d, "loss_fn_inputs", None) or {}
+        w = inputs.get("weights")
+        if w is not None and hasattr(w, "to_numpy"):
+            total += float(np.sum(w.to_numpy() > 0.0))
+    return total
+
+
+def _extract_ce_nll_and_tokens(metrics: dict[str, Any], batch: Sequence[Any]) -> tuple[float, float, float]:
+    """Return ``(loss_sum, resp_tokens, nll)`` across both Fireworks and Tinker metrics schemas."""
+    resp_toks = float(metrics.get("response_tokens", 0.0) or 0.0)
+    if resp_toks <= 0.0:
+        resp_toks = _batch_response_tokens(batch)
+    if "loss:sum" in metrics:
+        loss_sum = float(metrics["loss:sum"])
+        nll = loss_sum / max(1.0, resp_toks)
+        return loss_sum, resp_toks, nll
+    if "loss:mean" in metrics:
+        nll = float(metrics["loss:mean"])
+        loss_sum = nll * max(1.0, resp_toks)
+        return loss_sum, resp_toks, nll
+    loss_val = float(metrics.get("loss", 0.0) or 0.0)
+    nll = loss_val / max(1.0, resp_toks) if resp_toks > 0.0 else loss_val
+    return loss_val, resp_toks, nll
+
+
 def encode_sft_record(
     tok: Any,
     tmpl: Any,
@@ -47,7 +100,8 @@ def encode_sft_record(
     max_seq_tokens: int = 16384,
     reasoning_effort: str = "low",
     template_kwargs: dict[str, Any] | None = None,
-) -> tuple[sdk.Datum, int, int] | None:
+    types_mod: Any = sdk,
+) -> tuple[Any, int, int] | None:
     """Convert one SFT JSONL record into a next-token-shifted assistant-masked Datum."""
     msgs = rec["messages"]
     prompt_msgs = msgs[:-1]
@@ -74,11 +128,11 @@ def encode_sft_record(
         return None
     weights = [0.0] * n_prompt_targets + [1.0] * n_resp
 
-    datum = sdk.Datum(
-        model_input=sdk.ModelInput.from_ints(input_ids),
+    datum = types_mod.Datum(
+        model_input=types_mod.ModelInput.from_ints(input_ids),
         loss_fn_inputs={
-            "target_tokens": sdk.TensorData.from_numpy(np.asarray(target_ids, dtype=np.int64)),
-            "weights": sdk.TensorData.from_numpy(np.asarray(weights, dtype=np.float32)),
+            "target_tokens": types_mod.TensorData.from_numpy(np.asarray(target_ids, dtype=np.int64)),
+            "weights": types_mod.TensorData.from_numpy(np.asarray(weights, dtype=np.float32)),
         },
     )
     return datum, len(input_ids), n_resp
@@ -117,25 +171,28 @@ def cosine_lr(step: int, total_steps: int, lr_max: float, lr_min: float, warmup_
     return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress))
 
 
-def eval_validation_loss(trainer: sdk.FiretitanTrainingClient, val_batches: list[list[sdk.Datum]]) -> dict[str, float]:
+def eval_validation_loss(trainer: Any, val_batches: list[list[Any]]) -> dict[str, float]:
     total_loss = 0.0
     total_resp = 0.0
     for vb in val_batches:
         out = trainer.forward(vb, "cross_entropy").result()
         m = dict(getattr(out, "metrics", None) or {})
-        total_loss += float(m.get("loss:sum", 0.0))
-        total_resp += float(m.get("response_tokens", 0.0))
+        lsum, rtoks, _nll = _extract_ce_nll_and_tokens(m, vb)
+        total_loss += lsum
+        total_resp += rtoks
     nll = total_loss / max(1.0, total_resp)
     return {"val_loss_sum": round(total_loss, 4), "val_resp_tokens": total_resp, "val_nll": round(nll, 5)}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Arm C LoRA via Fireworks Serverless Training API")
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train Arm C LoRA via Fireworks or Tinker Serverless Training API")
+    parser.add_argument("--provider", default="fireworks", choices=["fireworks", "tinker"])
     parser.add_argument("--train", type=Path, default=Path("data/sft_v1/train.jsonl"))
     parser.add_argument("--val", type=Path, default=Path("data/sft_v1/val.jsonl"))
     parser.add_argument("--out-dir", type=Path, default=Path("runs/sft_v1_glm53"))
     parser.add_argument("--base-model", default=DEFAULT_BASE_MODEL)
     parser.add_argument("--hf-tokenizer", default=None, help="HF tokenizer repo or family alias (auto-detected if omitted)")
+    parser.add_argument("--init-state", default=None, help="Optional resumable state checkpoint path")
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=32)
     parser.add_argument("--epochs", type=int, default=2)
@@ -151,11 +208,23 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--promote-model-id", default="infer-climb-glm53-sft-v1")
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    return parser
 
-    api_key = os.environ.get("FIREWORKS_API_KEY")
-    if not api_key:
-        raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
+
+def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.provider == "tinker":
+        api_key = os.environ.get("TINKER_API_KEY")
+        if not api_key:
+            raise RuntimeError("TINKER_API_KEY must be set in environment")
+    else:
+        api_key = os.environ.get("FIREWORKS_API_KEY")
+        if not api_key:
+            raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
+
+    types_mod = get_provider_types(args.provider)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.out_dir / "train_log.jsonl"
@@ -174,6 +243,7 @@ def main() -> None:
                 json.loads(ln),
                 max_seq_tokens=args.max_seq_tokens,
                 template_kwargs=template_kwargs,
+                types_mod=types_mod,
             )
             if enc is not None:
                 train_items.append(enc)
@@ -188,6 +258,7 @@ def main() -> None:
                     json.loads(ln),
                     max_seq_tokens=args.max_seq_tokens,
                     template_kwargs=template_kwargs,
+                    types_mod=types_mod,
                 )
                 if enc is not None:
                     val_items.append(enc)
@@ -213,12 +284,21 @@ def main() -> None:
         f"total_tokens={total_train_toks/1e6:.2f}M"
     )
 
-    print(f"[2/4] Connecting to Fireworks Serverless Training API ({args.base_model}, r={args.rank}, tier={args.tier})...")
-    svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=SERVERLESS_TRAINING_URL)
+    if args.provider == "tinker":
+        import tinker
+
+        print(f"[2/4] Connecting to Tinker Training API ({args.base_model}, r={args.rank})...")
+        svc: Any = tinker.ServiceClient(api_key=api_key)
+    else:
+        print(f"[2/4] Connecting to Fireworks Serverless Training API ({args.base_model}, r={args.rank}, tier={args.tier})...")
+        svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=SERVERLESS_TRAINING_URL)
+
     summary: dict[str, Any] = {
+        "provider": args.provider,
         "base_model": args.base_model,
         "hf_tokenizer": resolved_hf_tok,
         "family": family,
+        "init_state": args.init_state,
         "rank": args.rank,
         "alpha": args.alpha,
         "epochs": args.epochs,
@@ -227,20 +307,38 @@ def main() -> None:
         "total_steps": total_steps,
         "checkpoints": [],
     }
+    run_errored = False
     try:
-        trainer = svc.create_lora_training_client(
-            base_model=args.base_model,
-            rank=args.rank,
-            alpha=args.alpha,
-            seed=args.seed,
-            train_mlp=True,
-            train_attn=True,
-            train_unembed=False,
-            training_tier=args.tier,
-        )
-        session_name = svc.training_session_name
-        summary["session_name"] = session_name
-        print(f"      Connected | session={session_name}")
+        session_name: str | None = None
+        if args.provider == "tinker":
+            if args.init_state:
+                trainer = svc.create_training_client_from_state(args.init_state).result()
+            else:
+                trainer = svc.create_lora_training_client(
+                    base_model=args.base_model,
+                    rank=args.rank,
+                    seed=args.seed,
+                    train_mlp=True,
+                    train_attn=True,
+                    train_unembed=False,
+                ).result()
+            print(f"      Connected to Tinker ({args.base_model})")
+        else:
+            trainer = svc.create_lora_training_client(
+                base_model=args.base_model,
+                rank=args.rank,
+                alpha=args.alpha,
+                seed=args.seed,
+                train_mlp=True,
+                train_attn=True,
+                train_unembed=False,
+                training_tier=args.tier,
+            )
+            if args.init_state:
+                trainer.load_state(args.init_state).result()
+            session_name = svc.training_session_name
+            summary["session_name"] = session_name
+            print(f"      Connected | session={session_name}")
 
         # Step 0 validation baseline
         if val_batches:
@@ -263,7 +361,7 @@ def main() -> None:
                 st = time.monotonic()
                 fb = trainer.forward_backward(batch, "cross_entropy").result()
                 trainer.optim_step(
-                    sdk.AdamParams(
+                    types_mod.AdamParams(
                         learning_rate=lr_cur,
                         weight_decay=args.weight_decay,
                         grad_clip_norm=args.grad_clip_norm,
@@ -271,9 +369,7 @@ def main() -> None:
                 ).result()
                 dt = time.monotonic() - st
                 m = dict(getattr(fb, "metrics", None) or {})
-                loss_sum = float(m.get("loss:sum", 0.0))
-                resp_toks = float(m.get("response_tokens", 1.0))
-                nll = loss_sum / max(1.0, resp_toks)
+                _loss_sum, resp_toks, nll = _extract_ce_nll_and_tokens(m, batch)
                 rec: dict[str, Any] = {
                     "step": global_step,
                     "epoch": round((ep_idx - 1) + b_idx / len(batches), 4),
@@ -332,8 +428,8 @@ def main() -> None:
         summary["best_state_path"] = best_state_path or summary["final_state_path"]
         summary["best_val_nll"] = best_val_nll if best_val_nll < float("inf") else None
 
-        # Promote best/final checkpoint to account registry
-        if args.promote_model_id:
+        # Promote best/final checkpoint to Fireworks account registry (Fireworks only)
+        if args.provider == "fireworks" and args.promote_model_id and session_name:
             print(f"[4/4] Promoting latest checkpoint to '{args.promote_model_id}'...")
             ctrl = sdk.FireworksClient(api_key=api_key)
             promotable = None
@@ -359,12 +455,16 @@ def main() -> None:
                     "kind": model_info.get("kind"),
                 }
                 print(f"      Promoted -> {model_info.get('name')} ({model_info.get('state')})")
+    except BaseException:
+        run_errored = True
+        raise
     finally:
-        svc.close()
+        close_provider_service(svc, args.provider, errored=run_errored)
 
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print("\n=== SFT TRAINING COMPLETE ===")
     print(json.dumps(summary, indent=2))
+    return summary
 
 
 if __name__ == "__main__":

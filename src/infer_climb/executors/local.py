@@ -98,9 +98,17 @@ def run_harness_job(
         raw_out = res.stderr if (res.stderr or "").strip() else (res.stdout or "")
         raw = _ANSI_RE.sub("", raw_out)
         non_empty = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-        last_line = non_empty[-1] if non_empty else ""
-        if last_line:
-            detail = f"{last_line} | tail: {raw[-600:]}"
+        # Skip pure caret/pointer lines (e.g. "^", "^^^^^", "~~~") common in Triton CompilationError / SyntaxError.
+        meaningful = [ln for ln in non_empty if not re.fullmatch(r"[\^\~\-\|\s]+", ln)]
+        exc_line = ""
+        for ln in reversed(meaningful):
+            if re.search(r"(?:Error|Exception|Warning|Assertion|Timeout|Fault)\b", ln):
+                exc_line = ln
+                break
+        if not exc_line and meaningful:
+            exc_line = meaningful[-1]
+        if exc_line:
+            detail = f"{exc_line} | tail: {raw[-600:]}"
         else:
             detail = raw[-800:]
         detail = redact_secrets(detail)

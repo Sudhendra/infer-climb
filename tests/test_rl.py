@@ -46,9 +46,11 @@ from infer_climb.train.fireworks_rl import (
     compute_turn_group_advantages,
     compute_turn_returns,
     filter_tasks_by_levels,
+    filter_tasks_excluding,
     is_candidate_harness_crash,
     load_sft_replay_datums,
     maybe_run_sft_replay_step,
+    parse_exclude_tasks_arg,
     parse_levels_arg,
     rl_cosine_lr,
     run_wave_rollouts,
@@ -1318,3 +1320,196 @@ def test_rl_cli_v3_flags_and_defaults() -> None:
     assert parsed.sft_replay_lr_scale == pytest.approx(0.25)
     assert parsed.mixed_kb_prob == pytest.approx(0.5)
     assert parsed.lxe_repo == "/tmp/lxe"
+
+
+# --------------------------------------------------------------------------- RL v4_ceiling & pool hygiene tests
+
+
+def test_v4_ceiling_reward_milestones_caps_and_turn1_bonus() -> None:
+    # Crash penalty matches exactness_fail (-0.45) in v4_ceiling
+    r_crash, cat_crash = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, harness_crashed=True),
+        reward_profile="v4_ceiling",
+    )
+    r_ex, cat_ex = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, exactness_passed=False),
+        reward_profile="v4_ceiling",
+    )
+    assert cat_crash == "crash" and cat_ex == "exactness_fail"
+    assert r_crash == pytest.approx(-0.45)
+    assert r_crash == pytest.approx(r_ex)
+
+    # Turn 1 below 2.5x: no milestones, no Turn-1 dominance bonus
+    r_2x, cat = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=1.0, prev_cum_speedup=1.0),
+        reward_profile="v4_ceiling",
+    )
+    assert cat == "keep"
+    assert r_2x == pytest.approx(0.40 + 1.50 * math.log2(2.0))
+
+    # Turn 1 hitting 3.0x: crosses 2.5x milestone (+0.50) + Turn-1 dominance (+0.30)
+    r_t1_3x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=2.0, prev_cum_speedup=1.0),
+        reward_profile="v4_ceiling",
+    )
+    assert r_t1_3x == pytest.approx(0.40 + 1.50 * math.log2(3.0) + 0.50 + 0.30)
+
+    # Turn 2 stacking 1.5x on top of cum_sp=3.0 -> cum_sp=4.5:
+    # MUST cross 4.0x (+0.75) and NOT re-trigger 2.5x; no Turn-1 dominance; gets stacking bonus!
+    r_t2_cross4, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=2,
+            kept=True,
+            median_gain=0.5,
+            prev_category="keep",
+            prev_cum_speedup=3.0,
+        ),
+        reward_profile="v4_ceiling",
+    )
+    expected_t2 = 0.40 + 1.50 * math.log2(1.5) + 0.75 + 0.50 * math.log2(1.5)
+    assert r_t2_cross4 == pytest.approx(expected_t2)
+
+    # Turn 3 stacking 2.0x on top of cum_sp=4.5 -> cum_sp=9.0: NEITHER milestone re-triggers!
+    r_t3_no_ms, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=3,
+            kept=True,
+            median_gain=1.0,
+            prev_category="keep",
+            prev_cum_speedup=4.5,
+        ),
+        reward_profile="v4_ceiling",
+    )
+    assert r_t3_no_ms == pytest.approx(0.40 + 1.50 * math.log2(2.0) + 0.50 * math.log2(2.0))
+
+    # Turn 2 recovery after crash crossing BOTH 2.5x and 4.0x: gets +0.50 +0.75 +0.35 recovery, no Turn-1 bonus
+    r_rec_5x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=2,
+            kept=True,
+            median_gain=4.0,
+            prev_category="crash",
+            prev_cum_speedup=1.0,
+        ),
+        reward_profile="v4_ceiling",
+    )
+    assert r_rec_5x == pytest.approx(0.40 + 1.50 * math.log2(5.0) + 0.50 + 0.75 + 0.35)
+
+    # Speedup capped at 10x and log2 term capped at 4.50; 10x and 1000x give identical reward
+    r_10x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=9.0, prev_cum_speedup=1.0),
+        reward_profile="v4_ceiling",
+    )
+    r_1000x, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(turn=1, kept=True, median_gain=999.0, prev_cum_speedup=1.0),
+        reward_profile="v4_ceiling",
+    )
+    # 0.40 + min(4.50, 1.5*log2(10)) + 0.50 + 0.75 + 0.30 = 6.45 <= 6.50
+    assert r_10x == pytest.approx(6.45)
+    assert r_1000x == pytest.approx(6.45)
+
+    # Per-turn reward cap at <= 6.5 even on extreme stacked Turn-2 keep
+    r_extreme_stack, _ = compute_hierarchical_turn_reward(
+        TurnOutcomeInput(
+            turn=2,
+            kept=True,
+            median_gain=999.0,
+            prev_category="keep",
+            prev_cum_speedup=1.5,
+        ),
+        reward_profile="v4_ceiling",
+    )
+    assert r_extreme_stack == pytest.approx(6.50)
+
+    # Discounted return-to-go G_t capped at <= 7.0 when return_cap=7.0
+    g_uncapped = compute_turn_returns([_make_turn(1, 6.45), _make_turn(2, 6.50)], gamma=0.4)
+    g_capped = compute_turn_returns([_make_turn(1, 6.45), _make_turn(2, 6.50)], gamma=0.4, return_cap=7.0)
+    assert g_uncapped[0] > 7.0
+    assert g_capped == pytest.approx([7.0, 6.50])
+
+
+def test_exclude_tasks_and_sft_replay_min_tokens(tmp_path: Path) -> None:
+    assert parse_exclude_tasks_arg(None) == []
+    assert parse_exclude_tasks_arg(" kb-l1-012 , kb-l2-042 , kb-l2-080 ") == [
+        "kb-l1-012",
+        "kb-l2-042",
+        "kb-l2-080",
+    ]
+
+    real_tasks = KernelBenchAdapter(jsonl_path=DEFAULT_RL_DATA_PATH).list_tasks()
+    filtered = filter_tasks_excluding(real_tasks, "kb-l1-012,kb-l2-042,kb-l2-080")
+    assert len(filtered) == len(real_tasks) - 3
+    for t in filtered:
+        assert "kb-l1-012" not in t.task_id
+        assert "kb-l2-042" not in t.task_id
+        assert "kb-l2-080" not in t.task_id
+
+    # SFT replay min_tokens filter
+    sft_file = tmp_path / "sft_lengths.jsonl"
+    rows = [
+        {
+            "id": "short",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        },
+        {
+            "id": "long",
+            "messages": [
+                {"role": "system", "content": "You are a kernel engineer."},
+                {"role": "user", "content": "Optimize Triton fused kernel " * 10},
+                {"role": "assistant", "content": "<hypothesis>Triton kernel</hypothesis><code>" + "x" * 200 + "</code>"},
+            ],
+        },
+    ]
+    sft_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    class _CharTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> Any:
+            return SimpleNamespace(ids=[ord(c) for c in text])
+
+    class _CharTmpl:
+        def render(self, messages: list[dict[str, str]], add_generation_prompt: bool = False, **_kw: Any) -> str:
+            parts = [f"<{m['role']}>{m['content']}</{m['role']}>" for m in messages]
+            if add_generation_prompt:
+                parts.append("<assistant>")
+            return "".join(parts)
+
+    all_datums = load_sft_replay_datums(sft_file, _CharTok(), _CharTmpl(), eos_id=9999, min_tokens=0)
+    assert len(all_datums) == 2
+
+    long_only = load_sft_replay_datums(sft_file, _CharTok(), _CharTmpl(), eos_id=9999, min_tokens=200)
+    assert len(long_only) == 1
+    assert len(long_only[0].model_input.to_ints()) >= 200
+
+    # Pool-level min_tokens filtering matches loader-level filtering
+    pool_filtered = SftReplayPool(all_datums, seed=7, min_tokens=200)
+    assert len(pool_filtered) == 1
+    assert len(pool_filtered.sample_batch(1)[0].model_input.to_ints()) >= 200
+
+    # CLI flags & defaults preserved
+    parser = build_arg_parser()
+    defaults = parser.parse_args([])
+    assert defaults.provider == "fireworks"
+    assert defaults.reward_profile == "v2"
+    assert defaults.exclude_tasks is None
+    assert defaults.sft_replay_min_tokens == 0
+
+    args_v4 = parser.parse_args(
+        [
+            "--provider",
+            "tinker",
+            "--reward-profile",
+            "v4_ceiling",
+            "--exclude-tasks",
+            "kb-l1-012,kb-l2-042,kb-l2-080",
+            "--sft-replay-min-tokens",
+            "512",
+        ]
+    )
+    assert args_v4.provider == "tinker"
+    assert args_v4.reward_profile == "v4_ceiling"
+    assert args_v4.exclude_tasks == "kb-l1-012,kb-l2-042,kb-l2-080"
+    assert args_v4.sft_replay_min_tokens == 512

@@ -103,6 +103,16 @@ def _make_llm(
             hf_tokenizer=resolved_tok,
             reasoning_effort=reasoning_effort or "medium",
         )
+    if model.startswith("tinker://"):
+        from infer_climb.train.sampler_client import TinkerSamplerLLMClient
+
+        key = api_key or os.environ.get("TINKER_API_KEY") or None
+        return TinkerSamplerLLMClient(
+            model,
+            api_key=key,
+            hf_tokenizer=hf_tokenizer,
+            reasoning_effort=reasoning_effort or "medium",
+        )
     if model.startswith(("claude-", "anthropic/")) and base_url == DEFAULT_BASE_URL:
         return AnthropicMessagesClient(model=model, api_key=api_key, reasoning_effort=reasoning_effort)
     if model.startswith(("gemini-", "google/")) and base_url == DEFAULT_BASE_URL:
@@ -209,7 +219,7 @@ def trap_eval(
     ),
     api_key: Optional[str] = typer.Option(None, help="API key (default: by host, FIREWORKS_API_KEY / OPENAI_API_KEY)."),
     hf_tokenizer: Optional[str] = typer.Option(
-        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// models."
+        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// or tinker:// models."
     ),
     predictions: Optional[Path] = typer.Option(None, exists=True, help="Score a {id: label} JSON file instead of a model."),
     lxe_repo: Optional[str] = typer.Option(None, help="Local lxe checkout for KB arms (else the live API is used)."),
@@ -237,10 +247,14 @@ def trap_eval(
             if model == "mock"
             else _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort, hf_tokenizer=hf_tokenizer)
         )
-        report = run_trap_eval(
-            cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,
-            repeats=repeats, max_workers=workers, cases_out=cases_out,
-        )
+        try:
+            report = run_trap_eval(
+                cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,
+                repeats=repeats, max_workers=workers, cases_out=cases_out,
+            )
+        finally:
+            if hasattr(llm, "close"):
+                llm.close()
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
@@ -386,7 +400,7 @@ def run(
         None, help="Optional reasoning_effort (e.g. low | medium | high) passed in extra_body."
     ),
     hf_tokenizer: Optional[str] = typer.Option(
-        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// models."
+        None, help="HF tokenizer repo or family alias (glm | inkling) for fw-sampler:// or tinker:// models."
     ),
     seed: Optional[int] = typer.Option(None, help="Sampling seed."),
     task_id: Optional[str] = typer.Option(None, help="Run only this task id (fast smoke tests)."),
@@ -455,6 +469,8 @@ def run(
         return task, task_cfg, res
 
     with ExitStack() as stack:
+        if hasattr(llm, "close"):
+            stack.callback(llm.close)
         if ex is not None:
             stack.enter_context(ex)  # one executor session (e.g. one Modal app) for every task
         if workers <= 1 or len(tasks) <= 1:

@@ -66,7 +66,12 @@ from infer_climb.loop.method_prompt import (
     parse_llm_response,
 )
 from infer_climb.tools.lxe_kb import LxeKnowledgeBase, TechniqueHit
-from infer_climb.train.fireworks_sft import encode_sft_record
+from infer_climb.train.fireworks_sft import (
+    _extract_ce_nll_and_tokens,
+    close_provider_service,
+    encode_sft_record,
+    get_provider_types,
+)
 from infer_climb.train.fireworks_smoke import (
     DEFAULT_BASE_MODEL,
     SERVERLESS_TRAINING_URL,
@@ -97,6 +102,18 @@ REWARD_KEEP_LOG2_COEFF: float = 1.50
 REWARD_KEEP_LOG2_CAP: float = 6.00
 REWARD_TURN2_RECOVERY_BONUS: float = 0.35
 REWARD_TURN2_STACK_LOG2_COEFF: float = 0.50
+
+# v4_ceiling reward profile constants
+REWARD_PROFILES: tuple[str, ...] = ("v2", "v4_ceiling")
+REWARD_V4_CRASH: float = -0.45
+REWARD_V4_SP_CAP: float = 10.0
+REWARD_V4_LOG2_CAP: float = 4.50
+REWARD_V4_STACK_LOG2_CAP: float = 3.00
+REWARD_V4_MILESTONE_2P5: float = 0.50
+REWARD_V4_MILESTONE_4P0: float = 0.75
+REWARD_V4_TURN1_DOMINANCE: float = 0.30
+REWARD_V4_TURN_CAP: float = 6.50
+REWARD_V4_RETURN_CAP: float = 7.00
 
 DEFAULT_GAMMA: float = 0.4
 DEFAULT_ADV_STD_FLOOR: float = 0.25
@@ -170,6 +187,8 @@ class TurnOutcomeInput:
     median_gain: float | None = None
     aa_band: float = 0.005
     prev_category: str | None = None
+    prev_cum_speedup: float = 1.0
+    cum_speedup: float | None = None
 
 
 def is_candidate_harness_crash(exc: Exception) -> bool:
@@ -195,12 +214,18 @@ def _compact_reason(reason: str, limit: int = 400) -> str:
 def compute_hierarchical_turn_reward(
     inp: TurnOutcomeInput,
     log2_cap: float = REWARD_KEEP_LOG2_CAP,
+    *,
+    reward_profile: str = "v2",
 ) -> tuple[float | None, str]:
     """Compute exact hierarchical hardware reward and category for a single turn.
 
     Returns ``(reward, category)`` where ``reward is None`` signals an infrastructure
     failure that must be masked out of group statistics and RL loss.
     """
+    if reward_profile not in REWARD_PROFILES:
+        raise ValueError(f"Unknown reward_profile {reward_profile!r}; expected one of {REWARD_PROFILES}")
+    is_v4 = reward_profile == "v4_ceiling"
+
     if inp.infra_error:
         return None, "infra_error"
     if inp.finish_reason == "length":
@@ -210,7 +235,7 @@ def compute_hierarchical_turn_reward(
     if not inp.lint_passed:
         return REWARD_LINT_OR_MEMORY_FAIL, "lint_fail"
     if inp.harness_crashed:
-        return REWARD_CRASH, "crash"
+        return (REWARD_V4_CRASH if is_v4 else REWARD_CRASH), "crash"
     if not inp.memory_passed:
         return REWARD_LINT_OR_MEMORY_FAIL, "memory_fail"
     if not inp.exactness_passed:
@@ -219,6 +244,30 @@ def compute_hierarchical_turn_reward(
     if inp.kept:
         gain = max(0.0, float(inp.median_gain or 0.0))
         speedup = 1.0 + gain
+        if is_v4:
+            sp_capped = min(REWARD_V4_SP_CAP, speedup)
+            log2_sp = math.log2(max(1.0, sp_capped))
+            reward = REWARD_KEEP_BASE + min(REWARD_V4_LOG2_CAP, REWARD_KEEP_LOG2_COEFF * log2_sp)
+
+            # Cumulative speedup first-crossing milestones (2.5x and 4.0x)
+            prev_cum = max(1.0, float(inp.prev_cum_speedup))
+            cum_sp = float(inp.cum_speedup) if inp.cum_speedup is not None else prev_cum * speedup
+            if prev_cum < 2.5 <= cum_sp:
+                reward += REWARD_V4_MILESTONE_2P5
+            if prev_cum < 4.0 <= cum_sp:
+                reward += REWARD_V4_MILESTONE_4P0
+
+            # Turn-1 dominance bonus for strong immediate speedup (>= 2.5x)
+            if inp.turn == 1 and speedup >= 2.5:
+                reward += REWARD_V4_TURN1_DOMINANCE
+
+            if inp.turn >= 2:
+                if inp.prev_category in RECOVERY_ELIGIBLE_PREV_CATEGORIES:
+                    reward += REWARD_TURN2_RECOVERY_BONUS
+                elif inp.prev_category == "keep":
+                    reward += REWARD_TURN2_STACK_LOG2_COEFF * min(REWARD_V4_STACK_LOG2_CAP, log2_sp)
+            return float(min(REWARD_V4_TURN_CAP, reward)), "keep"
+
         log2_sp = math.log2(max(1.0, speedup))
         reward = REWARD_KEEP_BASE + min(log2_cap, REWARD_KEEP_LOG2_COEFF * log2_sp)
         if inp.turn >= 2:
@@ -331,6 +380,8 @@ def compute_group_advantages(
 def compute_turn_returns(
     turns: Sequence[TurnRollout | float],
     gamma: float = DEFAULT_GAMMA,
+    *,
+    return_cap: float | None = None,
 ) -> list[float]:
     """Compute gated discounted return-to-go per turn (RL v2 credit assignment).
 
@@ -339,7 +390,7 @@ def compute_turn_returns(
         by a later recovery turn).
       - If ``r_t >= 0``: ``G_t = r_t + gamma * max(0.0, G_{t+1})`` (a winning/neutral
         turn receives discounted credit for positive future stacking, without being
-        unfairly penalized by a later crash).
+        unfairly penalized by a later crash), optionally capped at ``return_cap``.
     """
     n = len(turns)
     if n == 0:
@@ -358,6 +409,8 @@ def compute_turn_returns(
             g_t = r_t
         else:
             g_t = r_t + gamma * max(0.0, next_g)
+            if return_cap is not None:
+                g_t = min(float(return_cap), g_t)
         returns[idx] = float(g_t)
         next_g = g_t
     return returns
@@ -370,6 +423,7 @@ def compute_turn_group_advantages(
     std_floor: float = DEFAULT_ADV_STD_FLOOR,
     adv_clip: float = DEFAULT_ADV_CLIP,
     std_eps: float = 1e-6,
+    return_cap: float | None = None,
 ) -> tuple[dict[tuple[int, int], float], dict[str, Any]]:
     """Compute per-turn group-relative advantages with Dr.GRPO variance floor & clipping.
 
@@ -388,7 +442,7 @@ def compute_turn_group_advantages(
             continue
         if any(tr.reward is None or not math.isfinite(float(tr.reward)) for tr in traj.turns):
             continue
-        rets = compute_turn_returns(traj.turns, gamma=gamma)
+        rets = compute_turn_returns(traj.turns, gamma=gamma, return_cap=return_cap)
         valid_returns[idx] = rets
         max_turns = max(max_turns, len(rets))
 
@@ -491,6 +545,27 @@ def filter_tasks_by_levels(
     return filtered
 
 
+def parse_exclude_tasks_arg(exclude_arg: str | None) -> list[str]:
+    """Parse comma-separated ``--exclude-tasks`` IDs or substrings (e.g. ``'kb-l1-012,kb-l2-042'``)."""
+    if not exclude_arg:
+        return []
+    return [p.strip() for p in exclude_arg.split(",") if p.strip()]
+
+
+def filter_tasks_excluding(
+    tasks: Sequence[TaskSpec],
+    exclude: str | Sequence[str] | None,
+) -> list[TaskSpec]:
+    """Drop any task whose ``task_id`` equals or contains any pattern in ``exclude``."""
+    patterns = parse_exclude_tasks_arg(exclude) if isinstance(exclude, str) else [str(p).strip() for p in (exclude or []) if str(p).strip()]
+    if not patterns:
+        return list(tasks)
+    kept = [t for t in tasks if not any(pat in t.task_id for pat in patterns)]
+    if not kept:
+        raise ValueError(f"All tasks excluded by --exclude-tasks={patterns!r}")
+    return kept
+
+
 def sample_stratified_task_batch(
     tasks: Sequence[TaskSpec],
     batch_size: int,
@@ -564,8 +639,10 @@ def build_rl_datum(
     *,
     max_seq_tokens: int = 16384,
     include_weights: bool = False,
-) -> sdk.Datum | None:
-    """Build a next-token-shifted RL ``sdk.Datum`` aligned to Fireworks/Tinker schema.
+    include_sequence_ratio_mask: bool = False,
+    types_mod: Any = sdk,
+) -> Any | None:
+    """Build a next-token-shifted RL Datum aligned to Fireworks/Tinker schema.
 
     For ``full_ids = prompt_ids + comp_ids``:
       - ``input_ids = full_ids[:-1]``
@@ -597,17 +674,22 @@ def build_rl_datum(
     logprobs = [0.0] * prompt_mask + [float(lp) for lp in comp_logprobs]
     advantages = [0.0] * prompt_mask + [float(advantage)] * n_comp
 
-    loss_fn_inputs: dict[str, sdk.TensorData] = {
-        "target_tokens": sdk.TensorData.from_numpy(np.asarray(target_ids, dtype=np.int64)),
-        "logprobs": sdk.TensorData.from_numpy(np.asarray(logprobs, dtype=np.float32)),
-        "advantages": sdk.TensorData.from_numpy(np.asarray(advantages, dtype=np.float32)),
+    loss_fn_inputs: dict[str, Any] = {
+        "target_tokens": types_mod.TensorData.from_numpy(np.asarray(target_ids, dtype=np.int64)),
+        "logprobs": types_mod.TensorData.from_numpy(np.asarray(logprobs, dtype=np.float32)),
+        "advantages": types_mod.TensorData.from_numpy(np.asarray(advantages, dtype=np.float32)),
     }
     if include_weights:
         weights = [0.0] * prompt_mask + [1.0] * n_comp
-        loss_fn_inputs["weights"] = sdk.TensorData.from_numpy(np.asarray(weights, dtype=np.float32))
+        loss_fn_inputs["weights"] = types_mod.TensorData.from_numpy(np.asarray(weights, dtype=np.float32))
+    if include_sequence_ratio_mask:
+        seq_mask = [0.0] * prompt_mask + [1.0] * n_comp
+        loss_fn_inputs["sequence_ratio_mask"] = types_mod.TensorData.from_numpy(
+            np.asarray(seq_mask, dtype=np.float32)
+        )
 
-    return sdk.Datum(
-        model_input=sdk.ModelInput.from_ints(input_ids),
+    return types_mod.Datum(
+        model_input=types_mod.ModelInput.from_ints(input_ids),
         loss_fn_inputs=loss_fn_inputs,
     )
 
@@ -618,15 +700,17 @@ def build_turn_rl_datums(
     *,
     max_seq_tokens: int = 16384,
     include_weights: bool = False,
-) -> tuple[list[sdk.Datum], int]:
-    """Build RL ``sdk.Datum`` items for a turn (KB-search datum + code datum when KB was queried).
+    include_sequence_ratio_mask: bool = False,
+    types_mod: Any = sdk,
+) -> tuple[list[Any], int]:
+    """Build RL Datum items for a turn (KB-search datum + code datum when KB was queried).
 
     Returns ``(datums, completion_tokens_count)``. Both the KB-search turn and the follow-up
     code turn share the turn's advantage so RL trains what to query AND how to use hits.
     """
     if tr.reward is None:
         return [], 0
-    out: list[sdk.Datum] = []
+    out: list[Any] = []
     comp_tokens = 0
     if tr.kb_prompt_ids and tr.kb_comp_ids and tr.kb_comp_logprobs:
         d_kb = build_rl_datum(
@@ -636,6 +720,8 @@ def build_turn_rl_datums(
             advantage,
             max_seq_tokens=max_seq_tokens,
             include_weights=include_weights,
+            include_sequence_ratio_mask=include_sequence_ratio_mask,
+            types_mod=types_mod,
         )
         if d_kb is not None:
             out.append(d_kb)
@@ -648,6 +734,8 @@ def build_turn_rl_datums(
             advantage,
             max_seq_tokens=max_seq_tokens,
             include_weights=include_weights,
+            include_sequence_ratio_mask=include_sequence_ratio_mask,
+            types_mod=types_mod,
         )
         if d_code is not None:
             out.append(d_code)
@@ -656,6 +744,15 @@ def build_turn_rl_datums(
 
 
 # --------------------------------------------------------------------------- SFT-anchor replay
+
+
+def _datum_token_count(datum: Any) -> int:
+    mi = getattr(datum, "model_input", None)
+    if mi is None:
+        return 0
+    if hasattr(mi, "to_ints"):
+        return len(mi.to_ints())
+    return int(getattr(mi, "length", 0))
 
 
 def load_sft_replay_datums(
@@ -667,11 +764,13 @@ def load_sft_replay_datums(
     max_seq_tokens: int = 16384,
     reasoning_effort: str = "low",
     template_kwargs: dict[str, Any] | None = None,
-) -> list[sdk.Datum]:
-    """Load and pre-encode an SFT JSONL dataset into ``cross_entropy`` ``sdk.Datum`` objects."""
+    min_tokens: int = 0,
+    types_mod: Any = sdk,
+) -> list[Any]:
+    """Load and pre-encode an SFT JSONL dataset into ``cross_entropy`` Datum objects."""
     if not jsonl_path.exists():
         raise FileNotFoundError(f"SFT replay dataset not found: {jsonl_path}")
-    datums: list[sdk.Datum] = []
+    datums: list[Any] = []
     for line in jsonl_path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -683,27 +782,34 @@ def load_sft_replay_datums(
             max_seq_tokens=max_seq_tokens,
             reasoning_effort=reasoning_effort,
             template_kwargs=template_kwargs,
+            types_mod=types_mod,
         )
         if enc is not None:
-            datums.append(enc[0])
+            datum, n_in, _n_resp = enc
+            if min_tokens > 0 and n_in < min_tokens:
+                continue
+            datums.append(datum)
     return datums
 
 
 class SftReplayPool:
     """Cycling shuffled without-replacement sampler over pre-encoded SFT datums."""
 
-    def __init__(self, datums: Sequence[sdk.Datum], *, seed: int = 42) -> None:
-        self._all: list[sdk.Datum] = list(datums)
+    def __init__(self, datums: Sequence[Any], *, seed: int = 42, min_tokens: int = 0) -> None:
+        if min_tokens > 0:
+            self._all: list[Any] = [d for d in datums if _datum_token_count(d) >= min_tokens]
+        else:
+            self._all = list(datums)
         self._rng = random.Random(seed)
-        self._pool: list[sdk.Datum] = []
+        self._pool: list[Any] = []
 
     def __len__(self) -> int:
         return len(self._all)
 
-    def sample_batch(self, batch_size: int) -> list[sdk.Datum]:
+    def sample_batch(self, batch_size: int) -> list[Any]:
         if batch_size <= 0 or not self._all:
             return []
-        batch: list[sdk.Datum] = []
+        batch: list[Any] = []
         for _ in range(batch_size):
             if not self._pool:
                 self._pool = list(self._all)
@@ -723,6 +829,7 @@ def maybe_run_sft_replay_step(
     replay_lr_scale: float,
     weight_decay: float = 0.01,
     grad_clip_norm: float = 1.0,
+    types_mod: Any = sdk,
 ) -> dict[str, Any] | None:
     """Run one gentle SFT-anchor ``cross_entropy`` update every ``replay_every`` RL steps."""
     if replay_pool is None or len(replay_pool) == 0 or replay_every <= 0 or replay_batch <= 0:
@@ -736,16 +843,14 @@ def maybe_run_sft_replay_step(
     replay_lr = float(lr_cur) * float(replay_lr_scale)
     fb = trainer.forward_backward(batch, "cross_entropy").result()
     trainer.optim_step(
-        sdk.AdamParams(
+        types_mod.AdamParams(
             learning_rate=replay_lr,
             weight_decay=weight_decay,
             grad_clip_norm=grad_clip_norm,
         )
     ).result()
     metrics = dict(getattr(fb, "metrics", None) or {})
-    loss_sum = float(metrics.get("loss:sum", metrics.get("loss", 0.0)))
-    resp_toks = float(metrics.get("response_tokens", 0.0))
-    sft_loss = loss_sum / resp_toks if resp_toks > 0.0 else loss_sum
+    _loss_sum, resp_toks, sft_loss = _extract_ce_nll_and_tokens(metrics, batch)
     return {
         "sft_replay_loss": round(float(sft_loss), 5),
         "sft_replay_lr": round(replay_lr, 8),
@@ -1571,9 +1676,10 @@ def _sample_one_turn(
     seed: int,
     timeout_s: float = 600.0,
     max_retries: int = 3,
+    types_mod: Any = sdk,
 ) -> tuple[list[int], list[float], str]:
     """Sample one completion and return ``(comp_ids, comp_logprobs, finish_reason)``."""
-    params = sdk.SamplingParams(
+    params = types_mod.SamplingParams(
         max_tokens=max_tokens,
         temperature=temperature,
         top_p=top_p,
@@ -1588,14 +1694,14 @@ def _sample_one_turn(
         try:
             if isinstance(sampling_client, ServerlessSMISampler):
                 res = sampling_client.sample(
-                    prompt=sdk.ModelInput.from_ints(prompt_ids),
+                    prompt=types_mod.ModelInput.from_ints(prompt_ids),
                     num_samples=1,
                     sampling_params=params,
                     timeout_s=timeout_s,
                 ).result(timeout=timeout_s)
             else:
                 res = sampling_client.sample(
-                    prompt=sdk.ModelInput.from_ints(prompt_ids),
+                    prompt=types_mod.ModelInput.from_ints(prompt_ids),
                     num_samples=1,
                     sampling_params=params,
                 ).result(timeout=timeout_s)
@@ -1631,7 +1737,7 @@ def run_multi_turn_rollout(
     *,
     task: TaskSpec,
     group_idx: int,
-    sampling_client: sdk.FiretitanSamplingClient,
+    sampling_client: Any,
     adapter: KernelBenchAdapter,
     tok: Any,
     tmpl: Any,
@@ -1649,6 +1755,8 @@ def run_multi_turn_rollout(
     sample_timeout_s: float,
     base_seed: int,
     reward_cap: float = REWARD_KEEP_LOG2_CAP,
+    reward_profile: str = "v2",
+    types_mod: Any = sdk,
 ) -> TrajectoryRollout:
     """Execute one independent multi-turn rollout for ``task``."""
     system = build_system_prompt(arm, include_lxe_tool=False)
@@ -1694,6 +1802,7 @@ def run_multi_turn_rollout(
                 stop_strings=stop_strings,
                 seed=turn_seed,
                 timeout_s=sample_timeout_s,
+                types_mod=types_mod,
             )
         except Exception as exc:
             err_msg = redact_secrets(str(exc))[:400]
@@ -1817,8 +1926,10 @@ def run_multi_turn_rollout(
                 median_gain=median_gain,
                 aa_band=aa_band,
                 prev_category=prev_category,
+                prev_cum_speedup=cum_speedup,
             ),
             log2_cap=reward_cap,
+            reward_profile=reward_profile,
         )
 
         if turn_reward is None:
@@ -1965,12 +2076,14 @@ def run_wave_rollouts(
     sample_workers: int = 12,
     modal_workers: int = 8,
     reward_cap: float = REWARD_KEEP_LOG2_CAP,
+    reward_profile: str = "v2",
     sample_fn: Any = None,
     kb: Any = None,
     mixed_kb_prob: float = 0.0,
     kb_hardware: str = "L4",
     kb_limit: int = 3,
     task_arms: Mapping[str, Arm] | Sequence[Arm] | None = None,
+    types_mod: Any = sdk,
 ) -> dict[str, list[TrajectoryRollout]]:
     """Execute synchronized wave-batched multi-turn rollouts across all tasks in a step.
 
@@ -1990,7 +2103,12 @@ def run_wave_rollouts(
       - Wave 4 (State update): compute hierarchical rewards, update incumbent code,
         cumulative speedup, dead list, history, and ``prev_category``.
     """
-    sampler = _sample_one_turn if sample_fn is None else sample_fn
+    if sample_fn is not None:
+        sampler = sample_fn
+    else:
+
+        def sampler(client: Any, prompt_ids: list[int], **kwargs: Any) -> tuple[list[int], list[float], str]:
+            return _sample_one_turn(client, prompt_ids, types_mod=types_mod, **kwargs)
 
     if isinstance(task_arms, Mapping):
         assigned_arms: list[Arm] = [task_arms.get(t.task_id, arm) for t in tasks]
@@ -2394,8 +2512,10 @@ def run_wave_rollouts(
                     median_gain=rec["median_gain"],
                     aa_band=aa_band,
                     prev_category=st.prev_category,
+                    prev_cum_speedup=st.cum_speedup,
                 ),
                 log2_cap=reward_cap,
+                reward_profile=reward_profile,
             )
 
             if turn_reward is None:
@@ -2566,8 +2686,9 @@ def _promote_latest_checkpoint(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Multi-turn on-policy RL trainer (Arm D) via Fireworks Serverless Training API + Modal L4"
+        description="Multi-turn on-policy RL trainer (Arm D) via Fireworks or Tinker + Modal L4"
     )
+    parser.add_argument("--provider", default="fireworks", choices=["fireworks", "tinker"])
     parser.add_argument("--data", type=Path, default=DEFAULT_RL_DATA_PATH)
     parser.add_argument("--pilot-path", type=Path, default=DEFAULT_PILOT_PATH)
     parser.add_argument("--holdout-path", type=Path, default=DEFAULT_HOLDOUT_PATH)
@@ -2599,6 +2720,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=REWARD_KEEP_LOG2_CAP,
         help="Cap on 1.5 * log2(speedup) reward term (v2 default 6.0 covers up to 16x speedup)",
+    )
+    parser.add_argument(
+        "--reward-profile",
+        default="v2",
+        choices=list(REWARD_PROFILES),
+        help="Reward shaping profile: v2 (default) or v4_ceiling (crash=-0.45, sp<=10x, milestones, Turn-1 bonus, G_t<=7.0)",
     )
     parser.add_argument("--init-state", default=None, help="Resumable state checkpoint path for load_state()")
     parser.add_argument("--init-adapter", default=None, help="Promoted PEFT model resource for load_adapter()")
@@ -2660,6 +2787,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated KernelBench levels to train on (e.g. '1,2'; default: all levels)",
     )
     parser.add_argument(
+        "--exclude-tasks",
+        default=None,
+        help="Optional comma-separated task IDs or substrings to exclude from the RL training pool (e.g. 'kb-l1-012,kb-l2-042,kb-l2-080')",
+    )
+    parser.add_argument(
         "--sft-replay-data",
         type=Path,
         default=None,
@@ -2682,6 +2814,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="Multiplier on current RL learning rate for SFT anchor replay updates",
+    )
+    parser.add_argument(
+        "--sft-replay-min-tokens",
+        type=int,
+        default=0,
+        help="Minimum input token length for SFT replay datums (0 disables length filtering)",
     )
     parser.add_argument(
         "--mixed-kb-prob",
@@ -2728,9 +2866,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    api_key = os.environ.get("FIREWORKS_API_KEY")
-    if not api_key:
-        raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
+    if args.provider == "tinker":
+        api_key = os.environ.get("TINKER_API_KEY")
+        if not api_key:
+            raise RuntimeError("TINKER_API_KEY must be set in environment")
+        if args.init_adapter:
+            raise ValueError("--init-adapter is only supported with --provider fireworks; use --init-state for tinker")
+        if args.sampler_backend == "serverless_smi":
+            raise ValueError("--sampler-backend serverless_smi is only supported with --provider fireworks")
+        tinker_losses = {"cispo", "ppo", "gspo", "importance_sampling"}
+        if args.loss_fn not in tinker_losses:
+            raise ValueError(
+                f"--loss-fn {args.loss_fn!r} is not supported with --provider tinker; expected one of {sorted(tinker_losses)}"
+            )
+    else:
+        api_key = os.environ.get("FIREWORKS_API_KEY")
+        if not api_key:
+            raise RuntimeError("FIREWORKS_API_KEY must be set in environment")
     if args.init_state and args.init_adapter:
         raise ValueError("Pass at most one of --init-state or --init-adapter")
     if not (0.0 <= args.mixed_kb_prob <= 1.0):
@@ -2743,6 +2895,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         raise ValueError("--sft-replay-batch must be > 0")
     if args.sft_replay_lr_scale < 0.0:
         raise ValueError("--sft-replay-lr-scale must be >= 0.0")
+    if args.sft_replay_min_tokens < 0:
+        raise ValueError("--sft-replay-min-tokens must be >= 0")
     smi_keep_steps = parse_keep_steps_arg(args.smi_keep_steps)
     if args.smi_rolling_prefix is not None:
         probe_id = f"{args.smi_rolling_prefix}-s01"
@@ -2751,6 +2905,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 f"Invalid --smi-rolling-prefix {args.smi_rolling_prefix!r}: "
                 f"{probe_id!r} is not a valid Fireworks model ID (1-63 chars, lowercase a-z, 0-9, hyphen)"
             )
+
+    types_mod = get_provider_types(args.provider)
+    return_cap: float | None = REWARD_V4_RETURN_CAP if args.reward_profile == "v4_ceiling" else None
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.out_dir / "rl_log.jsonl"
@@ -2761,13 +2918,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if not all_tasks:
         raise RuntimeError(f"No tasks loaded from {args.data}")
     assert_tasks_uncontaminated(all_tasks, pilot_path=args.pilot_path, holdout_path=args.holdout_path)
+    loaded_n = len(all_tasks)
     allowed_levels = parse_levels_arg(args.levels)
     if allowed_levels is not None:
-        before_n = len(all_tasks)
         all_tasks = filter_tasks_by_levels(all_tasks, allowed_levels)
+    exclude_patterns = parse_exclude_tasks_arg(args.exclude_tasks)
+    if exclude_patterns:
+        all_tasks = filter_tasks_excluding(all_tasks, exclude_patterns)
+    filter_parts: list[str] = []
+    if allowed_levels is not None:
+        filter_parts.append(f"--levels={sorted(allowed_levels)}")
+    if exclude_patterns:
+        filter_parts.append(f"--exclude-tasks={exclude_patterns}")
+    if filter_parts:
         print(
-            f"[1/4] Loaded {before_n} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps); "
-            f"filtered to {len(all_tasks)} tasks for --levels={sorted(allowed_levels)}"
+            f"[1/4] Loaded {loaded_n} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps); "
+            f"filtered to {len(all_tasks)} tasks ({', '.join(filter_parts)})"
         )
     else:
         print(f"[1/4] Loaded {len(all_tasks)} RL tasks from {args.data} (ContaminationFirewall: 0 overlaps)")
@@ -2791,13 +2957,20 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             max_seq_tokens=args.max_seq_tokens,
             reasoning_effort=normalize_reasoning_effort(family, args.reasoning_effort),
             template_kwargs=template_kwargs,
+            min_tokens=args.sft_replay_min_tokens,
+            types_mod=types_mod,
         )
         if not sft_datums:
             raise RuntimeError(f"No valid SFT replay datums encoded from {args.sft_replay_data}")
-        sft_replay_pool = SftReplayPool(sft_datums, seed=args.seed + 7919)
+        sft_replay_pool = SftReplayPool(
+            sft_datums,
+            seed=args.seed + 7919,
+            min_tokens=args.sft_replay_min_tokens,
+        )
         print(
             f"      Pre-encoded {len(sft_replay_pool)} SFT-anchor replay datums from {args.sft_replay_data} "
-            f"(every={args.sft_replay_every}, batch={args.sft_replay_batch}, lr_scale={args.sft_replay_lr_scale})"
+            f"(every={args.sft_replay_every}, batch={args.sft_replay_batch}, "
+            f"lr_scale={args.sft_replay_lr_scale}, min_tokens={args.sft_replay_min_tokens})"
         )
 
     kb: LxeKnowledgeBase | None = None
@@ -2808,13 +2981,24 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             f"lxe_repo={args.lxe_repo or 'live-http-api'})"
         )
 
-    # 3. Connect to Fireworks Serverless Training API & warm-start LoRA
-    print(
-        f"[3/4] Connecting to Fireworks Serverless Training API "
-        f"({args.base_model}, r={args.rank}, alpha={args.alpha}, tier={args.tier}, loss={args.loss_fn})..."
-    )
-    svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=SERVERLESS_TRAINING_URL)
+    # 3. Connect to Training API (Fireworks or Tinker) & warm-start LoRA
+    if args.provider == "tinker":
+        import tinker
+
+        print(
+            f"[3/4] Connecting to Tinker Training API "
+            f"({args.base_model}, r={args.rank}, loss={args.loss_fn})..."
+        )
+        svc: Any = tinker.ServiceClient(api_key=api_key)
+    else:
+        print(
+            f"[3/4] Connecting to Fireworks Serverless Training API "
+            f"({args.base_model}, r={args.rank}, alpha={args.alpha}, tier={args.tier}, loss={args.loss_fn})..."
+        )
+        svc = sdk.FiretitanServiceClient(api_key=api_key, base_url=SERVERLESS_TRAINING_URL)
+
     summary: dict[str, Any] = {
+        "provider": args.provider,
         "base_model": args.base_model,
         "hf_tokenizer": resolved_hf_tok,
         "family": family,
@@ -2825,12 +3009,15 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "adv_std_floor": args.adv_std_floor,
         "adv_clip": args.adv_clip,
         "reward_cap": args.reward_cap,
+        "reward_profile": args.reward_profile,
         "stratify_levels": args.stratify_levels,
         "levels": sorted(allowed_levels) if allowed_levels is not None else None,
+        "exclude_tasks": exclude_patterns,
         "sft_replay_data": str(args.sft_replay_data) if args.sft_replay_data is not None else None,
         "sft_replay_every": args.sft_replay_every,
         "sft_replay_batch": args.sft_replay_batch,
         "sft_replay_lr_scale": args.sft_replay_lr_scale,
+        "sft_replay_min_tokens": args.sft_replay_min_tokens,
         "sft_replay_pool_size": len(sft_replay_pool) if sft_replay_pool is not None else 0,
         "mixed_kb_prob": args.mixed_kb_prob,
         "lxe_repo": args.lxe_repo,
@@ -2873,53 +3060,80 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         return chosen
 
     grad_acc_norm: sdk.GradAccNormalization | None = None
-    if args.grad_acc_norm == "num_loss_tokens":
-        grad_acc_norm = sdk.GradAccNormalization.NUM_LOSS_TOKENS
-    elif args.grad_acc_norm == "num_sequences":
-        grad_acc_norm = sdk.GradAccNormalization.NUM_SEQUENCES
+    if args.provider == "fireworks":
+        if args.grad_acc_norm == "num_loss_tokens":
+            grad_acc_norm = sdk.GradAccNormalization.NUM_LOSS_TOKENS
+        elif args.grad_acc_norm == "num_sequences":
+            grad_acc_norm = sdk.GradAccNormalization.NUM_SEQUENCES
 
     smi_deployer: ServerlessSMIRollingDeployer | None = None
     smi_sampler: ServerlessSMISampler | None = None
     final_promoted_model_name: str | None = None
+    run_errored = False
 
     try:
-        trainer = svc.create_lora_training_client(
-            base_model=args.base_model,
-            rank=args.rank,
-            alpha=args.alpha,
-            seed=args.seed,
-            train_mlp=True,
-            train_attn=True,
-            train_unembed=False,
-            training_tier=args.tier,
-        )
-        session_name = svc.training_session_name
-        summary["session_name"] = session_name
-        summary["run_id"] = trainer.run_id
-        summary["comms"] = trainer.comms
-        print(
-            f"      Connected | session={session_name} run_id={trainer.run_id} comms={trainer.comms} "
-            f"reinforce={trainer.supports_reinforce} policy_is={trainer.supports_policy_importance_sampling}"
-        )
+        session_name: str | None = None
+        if args.provider == "tinker":
+            if args.init_state:
+                t_load = time.monotonic()
+                print(f"      Warm-starting Tinker via create_training_client_from_state({args.init_state})...")
+                trainer = svc.create_training_client_from_state(args.init_state).result()
+                print(f"      Connected Tinker from state in {time.monotonic() - t_load:.1f}s")
+                summary["warm_start_ok"] = True
+            else:
+                trainer = svc.create_lora_training_client(
+                    base_model=args.base_model,
+                    rank=args.rank,
+                    seed=args.seed,
+                    train_mlp=True,
+                    train_attn=True,
+                    train_unembed=False,
+                ).result()
+                print(f"      Connected to Tinker ({args.base_model}, r={args.rank})")
+            try:
+                info = trainer.get_info()
+                if getattr(info, "model_id", None):
+                    summary["model_id"] = str(info.model_id)
+            except Exception:
+                pass
+        else:
+            trainer = svc.create_lora_training_client(
+                base_model=args.base_model,
+                rank=args.rank,
+                alpha=args.alpha,
+                seed=args.seed,
+                train_mlp=True,
+                train_attn=True,
+                train_unembed=False,
+                training_tier=args.tier,
+            )
+            session_name = svc.training_session_name
+            summary["session_name"] = session_name
+            summary["run_id"] = trainer.run_id
+            summary["comms"] = trainer.comms
+            print(
+                f"      Connected | session={session_name} run_id={trainer.run_id} comms={trainer.comms} "
+                f"reinforce={trainer.supports_reinforce} policy_is={trainer.supports_policy_importance_sampling}"
+            )
 
-        # Fail fast if loss_fn is not supported by this trainer
-        trainer.validate_loss_capabilities(args.loss_fn)
+            # Fail fast if loss_fn is not supported by this trainer
+            trainer.validate_loss_capabilities(args.loss_fn)
 
-        if args.init_state:
-            t_load = time.monotonic()
-            print(f"      Warm-starting via load_state({args.init_state})...")
-            load_res = trainer.load_state(args.init_state).result()
-            print(f"      Warm-start load_state OK in {time.monotonic() - t_load:.1f}s -> {getattr(load_res, 'path', load_res)}")
-            summary["warm_start_ok"] = True
-        elif args.init_adapter:
-            t_load = time.monotonic()
-            print(f"      Warm-starting via load_adapter({args.init_adapter})...")
-            load_res = trainer.load_adapter(args.init_adapter).result()
-            print(f"      Warm-start load_adapter OK in {time.monotonic() - t_load:.1f}s -> {load_res}")
-            summary["warm_start_ok"] = True
+            if args.init_state:
+                t_load = time.monotonic()
+                print(f"      Warm-starting via load_state({args.init_state})...")
+                load_res = trainer.load_state(args.init_state).result()
+                print(f"      Warm-start load_state OK in {time.monotonic() - t_load:.1f}s -> {getattr(load_res, 'path', load_res)}")
+                summary["warm_start_ok"] = True
+            elif args.init_adapter:
+                t_load = time.monotonic()
+                print(f"      Warm-starting via load_adapter({args.init_adapter})...")
+                load_res = trainer.load_adapter(args.init_adapter).result()
+                print(f"      Warm-start load_adapter OK in {time.monotonic() - t_load:.1f}s -> {load_res}")
+                summary["warm_start_ok"] = True
 
         # Prepare Serverless SMI rolling deployer & step-1 sampler when --sampler-backend serverless_smi
-        if args.sampler_backend == "serverless_smi":
+        if args.provider == "fireworks" and args.sampler_backend == "serverless_smi":
             account_id = _extract_account_id(
                 api_key,
                 session_name=session_name,
@@ -2934,7 +3148,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             smi_deployer = ServerlessSMIRollingDeployer(
                 api_key=api_key,
                 account_id=account_id,
-                session_name=session_name,
+                session_name=session_name or "",
                 base_model=args.base_model,
                 rolling_prefix=smi_prefix,
                 init_model=args.smi_init_model,
@@ -2963,7 +3177,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         # 4. Start Modal L4 executor once for the whole RL run
         print(
             f"[4/4] Starting ModalKernelExecutor(gpu={args.gpu}, use_deployed={not args.ephemeral_modal}) "
-            f"and running {args.steps} on-policy RL steps (sampler_backend={args.sampler_backend})..."
+            f"and running {args.steps} on-policy RL steps (provider={args.provider}, sampler_backend={args.sampler_backend})..."
         )
         with ModalKernelExecutor(
             gpu=args.gpu,
@@ -2992,9 +3206,16 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
 
                 # Step 4.1: Publish current weights for strictly on-policy sampling
                 close_sampler_after_rollout = False
-                if args.sampler_backend == "serverless_smi":
+                if args.provider == "tinker":
+                    if step == 1 and args.init_sampler:
+                        sampler_path = args.init_sampler
+                        sampling_client: Any = svc.create_sampling_client(model_path=sampler_path).result()
+                    else:
+                        sampling_client = trainer.save_weights_and_get_sampling_client().result()
+                        sampler_path = f"tinker-snapshot-step-{global_step:03d}"
+                elif args.sampler_backend == "serverless_smi":
                     assert smi_sampler is not None
-                    sampling_client: Any = smi_sampler
+                    sampling_client = smi_sampler
                     sampler_path = smi_sampler.model_name
                 else:
                     if step == 1 and args.init_sampler:
@@ -3036,12 +3257,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         sample_workers=args.sample_workers,
                         modal_workers=args.modal_workers,
                         reward_cap=args.reward_cap,
+                        reward_profile=args.reward_profile,
                         kb=kb,
                         mixed_kb_prob=args.mixed_kb_prob,
                         kb_hardware=executor.gpu,
+                        types_mod=types_mod,
                     )
                 finally:
-                    if close_sampler_after_rollout:
+                    if close_sampler_after_rollout and hasattr(sampling_client, "close"):
                         sampling_client.close()
                 rollout_wall_s = time.monotonic() - rollout_t0
 
@@ -3051,7 +3274,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     for task in batch_tasks:
                         for traj in sorted(trajectories_by_task[task.task_id], key=lambda x: x.group_idx):
                             turn_returns = (
-                                compute_turn_returns(traj.turns, gamma=args.gamma) if traj.valid else []
+                                compute_turn_returns(traj.turns, gamma=args.gamma, return_cap=return_cap)
+                                if traj.valid
+                                else []
                             )
                             rf.write(
                                 json.dumps(
@@ -3097,7 +3322,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             )
 
                 # Step 4.3: Compute advantages & construct RL Datums
-                datums: list[sdk.Datum] = []
+                datums: list[Any] = []
                 comp_tokens_trained = 0
                 valid_groups = 0
                 skipped_zero_var_groups = 0
@@ -3112,6 +3337,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                             gamma=args.gamma,
                             std_floor=args.adv_std_floor,
                             adv_clip=args.adv_clip,
+                            return_cap=return_cap,
                         )
                         if not adv_by_tt:
                             if g_stats.get("skipped_reason") == "zero_variance":
@@ -3124,6 +3350,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                 tr,
                                 adv,
                                 max_seq_tokens=args.max_seq_tokens,
+                                include_sequence_ratio_mask=(args.provider == "tinker" and args.loss_fn == "gspo"),
+                                types_mod=types_mod,
                             )
                             datums.extend(t_datums)
                             comp_tokens_trained += t_toks
@@ -3141,6 +3369,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                                     tr,
                                     adv,
                                     max_seq_tokens=args.max_seq_tokens,
+                                    include_sequence_ratio_mask=(args.provider == "tinker" and args.loss_fn == "gspo"),
+                                    types_mod=types_mod,
                                 )
                                 datums.extend(t_datums)
                                 comp_tokens_trained += t_toks
@@ -3154,14 +3384,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 if datums:
                     fb_out = trainer.forward_backward(datums, args.loss_fn).result()
                     fb_metrics = dict(getattr(fb_out, "metrics", None) or {})
-                    opt_out = trainer.optim_step(
-                        sdk.AdamParams(
-                            learning_rate=lr_cur,
-                            weight_decay=args.weight_decay,
-                            grad_clip_norm=args.grad_clip_norm,
-                        ),
-                        grad_accumulation_normalization=grad_acc_norm,
-                    ).result()
+                    adam_params = types_mod.AdamParams(
+                        learning_rate=lr_cur,
+                        weight_decay=args.weight_decay,
+                        grad_clip_norm=args.grad_clip_norm,
+                    )
+                    if args.provider == "tinker":
+                        opt_out = trainer.optim_step(adam_params).result()
+                    else:
+                        opt_out = trainer.optim_step(
+                            adam_params,
+                            grad_accumulation_normalization=grad_acc_norm,
+                        ).result()
                     optim_metrics = dict(getattr(opt_out, "metrics", None) or {})
                     sft_replay_info = maybe_run_sft_replay_step(
                         trainer=trainer,
@@ -3173,6 +3407,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         replay_lr_scale=args.sft_replay_lr_scale,
                         weight_decay=args.weight_decay,
                         grad_clip_norm=args.grad_clip_norm,
+                        types_mod=types_mod,
                     )
                 else:
                     skipped_optim = True
@@ -3285,8 +3520,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 save_sampler_now = is_final_step or (
                     args.save_every > 0 and global_step % args.save_every == 0
                 )
-                save_state_now = is_final_step or (
-                    args.save_state_every > 0 and global_step % args.save_state_every == 0
+                save_state_now = args.save_state_every > 0 and (
+                    is_final_step or global_step % args.save_state_every == 0
                 )
                 if save_sampler_now or save_state_now:
                     ckpt_entry: dict[str, Any] = {"step": global_step}
@@ -3378,7 +3613,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         ):
             final_promote_id = smi_deployer.model_id_for_step(final_global_step)
 
-        if final_promote_id and session_name:
+        if args.provider == "fireworks" and final_promote_id and session_name:
             print(f"      Promoting latest checkpoint to '{final_promote_id}'...")
             promoted = _promote_latest_checkpoint(
                 api_key=api_key,
@@ -3391,6 +3626,9 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 summary["promoted_model"] = promoted
                 final_promoted_model_name = promoted.get("name")
                 print(f"      Promoted -> {final_promoted_model_name} ({promoted.get('state')})")
+    except BaseException:
+        run_errored = True
+        raise
     finally:
         if smi_sampler is not None:
             try:
@@ -3412,7 +3650,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     f"      Warning: Serverless SMI finalize error ({type(exc).__name__}: {exc}); "
                     f"current_deployed={smi_deployer.current_model_name} (dm={smi_deployer.current_dm_name})"
                 )
-        if args.delete_session_on_exit:
+        if args.provider == "fireworks" and args.delete_session_on_exit:
             try:
                 sid = svc.training_session_id
                 svc.delete_training_session()
@@ -3422,7 +3660,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 summary["session_deleted"] = False
                 summary["session_delete_error"] = f"{type(exc).__name__}: {exc}"
                 print(f"      Warning: failed to delete training session: {type(exc).__name__}: {exc}")
-        svc.close()
+        close_provider_service(svc, args.provider, errored=run_errored)
 
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print("\n=== RL TRAINING COMPLETE ===")

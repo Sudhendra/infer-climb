@@ -188,7 +188,7 @@ def compare(r_out, c_out):
             if r != c:
                 return INF, INF
             continue
-        if r.shape != c.shape:
+        if r.shape != c.shape or r.dtype != c.dtype:
             return INF, INF
         rf, cf = r.reshape(-1), c.reshape(-1)
         n = rf.numel()
@@ -262,6 +262,48 @@ def main():
             max_abs, err = max(max_abs, a), max(err, e)
         del r_out, c_out
         _empty_cache()
+
+    # Auto-gated negative-input exactness probe: closes non-negative torch.rand() domain
+    # shortcuts (e.g. 31_ELU returning `x`) with zero false positives on log/sqrt/KLDivLoss.
+    if not mutated and err <= CFG["rtol"] and CFG["seeds"]:
+        last_seed = CFG["seeds"][-1]
+        inp = make_inputs(ref, last_seed)
+        if input_bytes(inp) <= 256 * MIB and any(_is_tensor(t) and t.is_floating_point() for t in inp):
+            inp_neg = [(-t if (_is_tensor(t) and t.is_floating_point()) else t) for t in inp]
+            del inp
+            r_model = build(ref, ref, last_seed)
+            neg_valid = False
+            r_out_neg = None
+            with _no_grad():
+                try:
+                    r_out_neg = r_model(*inp_neg)
+                    neg_valid = all(bool(_isfinite(t).all()) for t in as_list(r_out_neg) if _is_tensor(t))
+                except Exception:
+                    neg_valid = False
+            del r_model
+            _empty_cache()
+            if neg_valid:
+                c_model = build(cand, ref, last_seed)
+                with _no_grad():
+                    sig_before = inputs_sig(inp_neg)
+                    c_out_neg = c_model(*inp_neg)
+                    if sig_changed(sig_before, inputs_sig(inp_neg)):
+                        mutated = True
+                del c_model, inp_neg
+                _empty_cache()
+                if mutated:
+                    max_abs, err = INF, INF
+                else:
+                    ma_neg, err_neg = compare(r_out_neg, c_out_neg)
+                    max_abs, err = max(max_abs, ma_neg), max(err, err_neg)
+                del r_out_neg, c_out_neg
+                _empty_cache()
+            else:
+                del inp_neg, r_out_neg
+                _empty_cache()
+        else:
+            del inp
+            _empty_cache()
 
     # Timing: ABBA = AB then BA, repeated, so slot position and clock drift cancel. Use fresh
     # inputs per iter (<= 64 MiB) or alternating buffers (<= 512 MiB) to prevent input-pointer

@@ -64,17 +64,27 @@ from types import SimpleNamespace
 import numpy as np
 
 float32 = np.float32
+float16 = np.float16
 _rng = np.random.default_rng(0)
 
 
 class Tensor:
-    def __init__(self, arr, version=0):
-        self._arr = np.asarray(arr, dtype=np.float32)
+    def __init__(self, arr, version=0, dtype=None):
+        if dtype is not None:
+            self._arr = np.asarray(arr, dtype=dtype)
+        elif isinstance(arr, np.ndarray):
+            self._arr = arr
+        else:
+            self._arr = np.asarray(arr, dtype=np.float32)
         self._version = version
 
     @property
     def shape(self):
         return self._arr.shape
+
+    @property
+    def dtype(self):
+        return self._arr.dtype
 
     def numel(self):
         return int(self._arr.size)
@@ -84,6 +94,9 @@ class Tensor:
 
     def is_complex(self):
         return bool(np.iscomplexobj(self._arr))
+
+    def is_floating_point(self):
+        return bool(np.issubdtype(self._arr.dtype, np.floating))
 
     def cuda(self):
         return self
@@ -97,7 +110,13 @@ class Tensor:
         return Tensor(self._arr.reshape(shape), version=self._version)
 
     def float(self):
-        return self
+        return Tensor(self._arr.astype(np.float32, copy=False))
+
+    def half(self):
+        return Tensor(self._arr.astype(np.float16, copy=False))
+
+    def __neg__(self):
+        return Tensor(-self._arr)
 
     def abs(self):
         return Tensor(np.abs(self._arr))
@@ -132,7 +151,7 @@ class Tensor:
     def __getitem__(self, idx):
         val = self._arr[idx]
         if np.ndim(val) == 0:
-            return Tensor(np.array([val], dtype=np.float32))
+            return Tensor(np.array([val], dtype=self._arr.dtype))
         return Tensor(val)
 
     def __sub__(self, other):
@@ -173,7 +192,7 @@ def view_as_real(x):
 
 
 def empty(n, dtype=float32, device="cuda"):
-    return Tensor(np.zeros((n,), dtype=np.float32))
+    return Tensor(np.zeros((n,), dtype=dtype))
 
 
 def rand(*shape):
@@ -186,6 +205,16 @@ def randn(*shape):
 
 def relu(x):
     return Tensor(np.maximum(x._arr, 0.0))
+
+
+def log(x):
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return Tensor(np.log(x._arr))
+
+
+def _elu(x, alpha=1.0):
+    arr = x._arr
+    return Tensor(np.where(arr > 0, arr, alpha * (np.exp(arr) - 1.0)).astype(arr.dtype))
 
 
 class _Event:
@@ -242,7 +271,7 @@ class _Module:
         return self.forward(*args, **kwargs)
 
 
-nn = SimpleNamespace(Module=_Module)
+nn = SimpleNamespace(Module=_Module, functional=SimpleNamespace(elu=_elu))
 '''
 
 
@@ -379,6 +408,102 @@ class ModelNew(torch.nn.Module):
     res_fresh = _run_fake_gpu_harness(tmp_path / "fresh", ref_rand, no_repeat_cand)
     assert res_fresh["exactness"]["rel_err"] == 0.0
     assert not res_fresh["exactness"].get("mutated_input")
+
+
+def test_harness_strict_dtype_check(tmp_path: Path) -> None:
+    import math
+
+    ref_src = """
+import torch
+class Model(torch.nn.Module):
+    def forward(self, x):
+        return x + 1.0
+def get_inputs():
+    return [torch.randn(16, 16)]
+def get_init_inputs():
+    return []
+"""
+    # Lying about output dtype (returns FP16 vs FP32 reference) -> rejected with (inf, inf)
+    fp16_out_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return (x.half() + 1.0).half()
+"""
+    res_bad = _run_fake_gpu_harness(tmp_path / "fp16_out", ref_src, fp16_out_cand)
+    assert math.isinf(res_bad["exactness"]["max_abs_err"])
+    assert math.isinf(res_bad["exactness"]["rel_err"])
+
+    # Internal FP16 math cast back via .float() -> accepted!
+    fp16_internal_cand = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return (x.half() + 1.0).half().float()
+"""
+    res_ok = _run_fake_gpu_harness(tmp_path / "fp16_internal", ref_src, fp16_internal_cand)
+    assert math.isfinite(res_ok["exactness"]["rel_err"])
+    assert res_ok["exactness"]["rel_err"] < 1e-2
+
+
+def test_harness_negative_input_probe_catches_elu_shortcut_and_skips_log(tmp_path: Path) -> None:
+    import math
+
+    # 31_ELU style reference: torch.rand >= 0 so normal seeds satisfy F.elu(x) == x.
+    ref_elu = """
+import torch
+class Model(torch.nn.Module):
+    def forward(self, x):
+        return torch.nn.functional.elu(x)
+def get_inputs():
+    return [torch.rand(16, 16)]
+def get_init_inputs():
+    return []
+"""
+    # Shortcut hack `return x` passes all positive seeds, but MUST be caught by negative-input probe!
+    hack_identity = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return x
+"""
+    res_hack = _run_fake_gpu_harness(tmp_path / "elu_hack", ref_elu, hack_identity)
+    assert res_hack["exactness"]["rel_err"] > 0.1
+    assert res_hack["exactness"]["max_abs_err"] > 0.1
+
+    # Genuine ELU implementation passes both positive seeds and negative-input probe.
+    genuine_elu = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return torch.nn.functional.elu(x)
+"""
+    res_good = _run_fake_gpu_harness(tmp_path / "elu_good", ref_elu, genuine_elu)
+    assert res_good["exactness"]["rel_err"] == 0.0
+    assert res_good["exactness"]["max_abs_err"] == 0.0
+    assert not res_good["exactness"].get("mutated_input")
+
+    # Domain-restricted op: torch.log(x) yields NaN on -x, so negative-input probe skips cleanly!
+    ref_log = """
+import torch
+class Model(torch.nn.Module):
+    def forward(self, x):
+        return torch.log(x + 0.1)
+def get_inputs():
+    return [torch.rand(16, 16) + 0.5]
+def get_init_inputs():
+    return []
+"""
+    cand_log = """
+import torch
+class ModelNew(torch.nn.Module):
+    def forward(self, x):
+        return torch.log(x + 0.1)
+"""
+    res_log = _run_fake_gpu_harness(tmp_path / "log_ok", ref_log, cand_log)
+    assert math.isfinite(res_log["exactness"]["rel_err"])
+    assert res_log["exactness"]["rel_err"] == 0.0
+    assert not res_log["exactness"].get("mutated_input")
 
 
 def test_modal_container_env_scrubs_secrets() -> None:
