@@ -31,14 +31,16 @@ import json
 import math
 import os
 import random
+import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 
 import fireworks.training.sdk as sdk
@@ -866,11 +868,700 @@ def rl_cosine_lr(step: int, total_steps: int, lr_max: float, lr_min: float, warm
     return float(lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * progress)))
 
 
+# --------------------------------------------------------------------------- Serverless SMI sampler & rolling deployer
+
+FIREWORKS_API_BASE_URL = "https://api.fireworks.ai"
+FIREWORKS_COMPLETIONS_URL = "https://api.fireworks.ai/inference/v1/completions"
+SMI_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+_MODEL_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_keep_steps_arg(keep_steps_arg: str | None) -> set[int]:
+    """Parse optional comma-separated ``--smi-keep-steps`` CLI argument (e.g. ``'6,12'`` -> ``{6, 12}``)."""
+    if keep_steps_arg is None:
+        return set()
+    parts = [p.strip() for p in keep_steps_arg.split(",") if p.strip()]
+    keep: set[int] = set()
+    for part in parts:
+        try:
+            keep.add(int(part))
+        except ValueError as exc:
+            raise ValueError(f"Invalid step in --smi-keep-steps {keep_steps_arg!r}: {part!r}") from exc
+    return keep
+
+
+def _sanitize_model_id_prefix(raw: str, *, max_len: int = 56) -> str:
+    """Convert an arbitrary string into a valid Fireworks lowercase model-ID prefix."""
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", raw.strip().lower()).strip("-")
+    if not cleaned:
+        cleaned = "infer-climb-rl-live"
+    cleaned = cleaned[:max_len].rstrip("-")
+    if not cleaned:
+        cleaned = "infer-climb-rl-live"
+    return cleaned
+
+
+def _normalize_model_resource(account_id: str, model_name_or_id: str) -> tuple[str, str]:
+    """Return ``(full_model_name, model_id)`` for either a short model ID or full resource name."""
+    raw = model_name_or_id.strip().strip("/")
+    if raw.startswith("accounts/"):
+        parts = raw.split("/")
+        if len(parts) >= 4 and parts[2] == "models":
+            return raw, parts[3]
+        return raw, parts[-1]
+    if raw.startswith("models/"):
+        model_id = raw.split("/", 1)[1]
+        return f"accounts/{account_id}/models/{model_id}", model_id
+    return f"accounts/{account_id}/models/{raw}", raw
+
+
+def _normalize_dm_resource(account_id: str, dm_name_or_id: str) -> tuple[str, str]:
+    """Return ``(full_dm_name, dm_id)`` for any deployedModel resource name or short ID."""
+    raw = dm_name_or_id.strip().strip("/")
+    if raw.startswith("accounts/"):
+        parts = raw.split("/")
+        if len(parts) >= 4 and parts[2] == "deployedModels":
+            return raw, parts[3]
+        return raw, parts[-1]
+    if raw.startswith("deployedModels/"):
+        dm_id = raw.split("/", 1)[1]
+        return f"accounts/{account_id}/deployedModels/{dm_id}", dm_id
+    return f"accounts/{account_id}/deployedModels/{raw}", raw
+
+
+def _extract_account_id(
+    api_key: str,
+    *,
+    session_name: str | None = None,
+    init_model: str | None = None,
+    api_base_url: str = FIREWORKS_API_BASE_URL,
+    client: httpx.Client | None = None,
+) -> str:
+    """Resolve Fireworks account ID from ``session_name``, ``init_model``, or ``/v1/accounts``."""
+    for resource in (session_name, init_model):
+        if resource and resource.strip().startswith("accounts/"):
+            parts = resource.strip().split("/")
+            if len(parts) >= 2 and parts[1]:
+                return parts[1]
+    headers = {"Authorization": f"Bearer {api_key}"}
+    url = f"{api_base_url.rstrip('/')}/v1/accounts"
+    resp = client.get(url, headers=headers, timeout=20.0) if client is not None else httpx.get(url, headers=headers, timeout=20.0)
+    resp.raise_for_status()
+    accounts = resp.json().get("accounts") or []
+    if not accounts:
+        raise RuntimeError("No Fireworks accounts returned for API key")
+    return str(accounts[0]["name"]).rstrip("/").rsplit("/", 1)[-1]
+
+
+@dataclass(frozen=True)
+class SMISampledSequence:
+    """Drop-in ``SampledSequence`` compatible with ``FiretitanSamplingClient``."""
+
+    tokens: list[int]
+    logprobs: list[float]
+    stop_reason: str
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class SMISampleResponse:
+    """Drop-in ``SampleResponse`` compatible with ``FiretitanSamplingClient``."""
+
+    sequences: list[SMISampledSequence]
+
+
+class _ImmediateFuture:
+    """Minimal ``Future``-compatible wrapper returned by :meth:`ServerlessSMISampler.sample`."""
+
+    def __init__(self, value: SMISampleResponse) -> None:
+        self._value = value
+
+    def result(self, timeout: float | None = None) -> SMISampleResponse:  # noqa: ARG002
+        return self._value
+
+
+def _parse_smi_completions_response(data: Mapping[str, Any]) -> tuple[list[int], list[float], str, str]:
+    """Parse Fireworks Serverless SMI ``/inference/v1/completions`` response strictly.
+
+    Extracts exact completion token IDs and per-token logprobs, validating length equality
+    and finiteness so a malformed server response marks the trajectory ``infra_error``
+    instead of silently corrupting RL importance ratios.
+    """
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("smi_sampler_error: empty choices returned")
+
+    choice = choices[0] or {}
+    lp_obj = choice.get("logprobs") or {}
+    raw_obj = choice.get("raw_output") or {}
+
+    raw_comp_ids = lp_obj.get("token_ids")
+    if not raw_comp_ids:
+        raw_comp_ids = raw_obj.get("completion_token_ids")
+    if not raw_comp_ids:
+        raise RuntimeError("smi_sampler_error: empty completion token_ids returned")
+
+    raw_lps = lp_obj.get("token_logprobs")
+    if raw_lps is None:
+        raise RuntimeError(
+            f"smi_sampler_error: token_logprobs missing (tokens={len(raw_comp_ids)})"
+        )
+
+    comp_ids = [int(t) for t in raw_comp_ids]
+    if len(comp_ids) != len(raw_lps):
+        raise RuntimeError(
+            f"smi_sampler_error: token_ids/token_logprobs length mismatch "
+            f"(tokens={len(comp_ids)}, logprobs={len(raw_lps)})"
+        )
+
+    comp_logprobs = [0.0 if lp is None else float(lp) for lp in raw_lps]
+    if any(not math.isfinite(lp) for lp in comp_logprobs):
+        raise RuntimeError("smi_sampler_error: non-finite logprob returned")
+
+    text = str(choice.get("text") or "")
+    raw_finish = str(choice.get("finish_reason") or "stop").lower()
+    finish_reason = "length" if "length" in raw_finish else "stop"
+    return comp_ids, comp_logprobs, finish_reason, text
+
+
+class ServerlessSMISampler:
+    """Drop-in on-policy sampler backed by Fireworks Serverless SMI ``/inference/v1/completions``.
+
+    Sends exact integer ``prompt`` token IDs (zero re-tokenization drift) and parses exact
+    ``logprobs.token_ids``, ``logprobs.token_logprobs``, and ``raw_output.completion_token_ids``.
+    Exposes both :meth:`sample_tokens` and a ``FiretitanSamplingClient``-compatible
+    :meth:`sample` method for seamless drop-in use in :func:`_sample_one_turn` and
+    :func:`run_wave_rollouts`.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        api_key: str,
+        base_url: str = FIREWORKS_COMPLETIONS_URL,
+        timeout_s: float = 180.0,
+        max_retries: int = 5,
+        backoff_base_s: float = 1.0,
+        backoff_max_s: float = 30.0,
+        max_connections: int = 64,
+        client: httpx.Client | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.model_name = model_name
+        self.api_key = api_key
+        self.base_url = base_url
+        self.timeout_s = float(timeout_s)
+        self.max_retries = max(1, int(max_retries))
+        self.backoff_base_s = float(backoff_base_s)
+        self.backoff_max_s = float(backoff_max_s)
+        self._sleep = sleep_fn
+        self._owns_client = client is None
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if client is not None:
+            self._client = client
+        else:
+            self._client = httpx.Client(
+                timeout=httpx.Timeout(self.timeout_s),
+                limits=httpx.Limits(
+                    max_connections=max(32, max_connections),
+                    max_keepalive_connections=max(16, max_connections // 2),
+                ),
+            )
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> ServerlessSMISampler:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def sample_tokens(
+        self,
+        prompt_token_ids: Sequence[int],
+        *,
+        max_tokens: int = 4096,
+        temperature: float = 0.8,
+        top_p: float = 1.0,
+        stop_strings: Sequence[str] | None = None,
+        seed: int | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[list[int], list[float], str, str]:
+        """POST integer ``prompt_token_ids`` to Serverless SMI and return ``(comp_ids, logprobs, finish_reason, text)``."""
+        payload: dict[str, Any] = {
+            "model": self.model_name,
+            "prompt": [int(t) for t in prompt_token_ids],
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "logprobs": 1,
+            "raw_output": True,
+        }
+        stops = [str(s) for s in (stop_strings or []) if s]
+        if stops:
+            payload["stop"] = stops
+        if seed is not None:
+            payload["seed"] = int(seed)
+
+        req_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        last_exc: Exception | None = None
+        last_status: int | None = None
+        last_body = ""
+
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                resp = self._client.post(
+                    self.base_url,
+                    headers=self._headers,
+                    json=payload,
+                    timeout=req_timeout,
+                )
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    delay = min(self.backoff_max_s, self.backoff_base_s * (2 ** (attempt - 1)))
+                    self._sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"smi_sampler_error: {type(exc).__name__}: {exc}"
+                ) from exc
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    raise RuntimeError(f"smi_sampler_error: invalid JSON response: {exc}") from exc
+                return _parse_smi_completions_response(data)
+
+            last_status = resp.status_code
+            last_body = (resp.text or "")[:300]
+            if resp.status_code in SMI_RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                retry_after = resp.headers.get("Retry-After")
+                delay = min(self.backoff_max_s, self.backoff_base_s * (2 ** (attempt - 1)))
+                if retry_after:
+                    try:
+                        delay = min(self.backoff_max_s, max(0.0, float(retry_after)))
+                    except ValueError:
+                        pass
+                self._sleep(delay)
+                continue
+
+            raise RuntimeError(f"smi_sampler_error: HTTP {last_status}: {last_body}")
+
+        if last_exc is not None:
+            raise RuntimeError(f"smi_sampler_error: {type(last_exc).__name__}: {last_exc}") from last_exc
+        raise RuntimeError(f"smi_sampler_error: HTTP {last_status}: {last_body}")
+
+    def sample(
+        self,
+        prompt: Any,
+        num_samples: int = 1,  # noqa: ARG002
+        sampling_params: Any = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> _ImmediateFuture:
+        """``FiretitanSamplingClient.sample(...)``-compatible entry point."""
+        prompt_ids = prompt.to_ints() if hasattr(prompt, "to_ints") else [int(t) for t in prompt]
+        max_tokens = 4096
+        temperature = 0.8
+        top_p = 1.0
+        stop_strings: list[str] | None = None
+        seed: int | None = None
+        if sampling_params is not None:
+            if getattr(sampling_params, "max_tokens", None) is not None:
+                max_tokens = int(sampling_params.max_tokens)
+            if getattr(sampling_params, "temperature", None) is not None:
+                temperature = float(sampling_params.temperature)
+            if getattr(sampling_params, "top_p", None) is not None:
+                top_p = float(sampling_params.top_p)
+            raw_stop = getattr(sampling_params, "stop", None)
+            if isinstance(raw_stop, str):
+                stop_strings = [raw_stop]
+            elif raw_stop is not None:
+                stop_strings = [str(s) for s in raw_stop if isinstance(s, str)]
+            if getattr(sampling_params, "seed", None) is not None:
+                seed = int(sampling_params.seed)
+
+        comp_ids, comp_logprobs, finish_reason, text = self.sample_tokens(
+            prompt_ids,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            stop_strings=stop_strings,
+            seed=seed,
+            timeout_s=timeout_s,
+        )
+        seq = SMISampledSequence(
+            tokens=comp_ids,
+            logprobs=comp_logprobs,
+            stop_reason=finish_reason,
+            text=text,
+        )
+        return _ImmediateFuture(SMISampleResponse(sequences=[seq]))
+
+
+class ServerlessSMIRollingDeployer:
+    """Rolling Serverless SMI LoRA swapper for strictly on-policy RL without exceeding the 3-slot limit.
+
+    After each RL optimizer step ``s``, promotes the freshly saved sampler weights to
+    ``{rolling_prefix}-s{s:02d}``, unloads the previous temporary rolling ``deployedModel``
+    (never touching ``init_model``), deploys the new model onto Serverless SMI, waits until
+    ``DEPLOYED``, deletes the previous temporary model unless its step is in ``keep_steps``
+    (or it is ``init_model``), and returns a fresh :class:`ServerlessSMISampler`.
+    """
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        account_id: str,
+        session_name: str,
+        base_model: str,
+        rolling_prefix: str,
+        init_model: str | None = None,
+        keep_steps: set[int] | None = None,
+        api_base_url: str = FIREWORKS_API_BASE_URL,
+        completions_url: str = FIREWORKS_COMPLETIONS_URL,
+        sample_timeout_s: float = 180.0,
+        deploy_timeout_s: float = 300.0,
+        deploy_poll_s: float = 3.0,
+        ready_timeout_s: float = 120.0,
+        ready_poll_s: float = 2.0,
+        ckpt_poll_attempts: int = 15,
+        ckpt_poll_s: float = 2.0,
+        max_connections: int = 64,
+        ctrl_client: Any = None,
+        http_client: httpx.Client | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.api_key = api_key
+        self.account_id = account_id
+        self.session_name = session_name
+        self.base_model = base_model
+        self.rolling_prefix = rolling_prefix
+        self.init_model: str | None = (
+            _normalize_model_resource(account_id, init_model)[0] if init_model else None
+        )
+        self.keep_steps: set[int] = set(keep_steps or set())
+        self.api_base_url = api_base_url.rstrip("/")
+        self.completions_url = completions_url
+        self.sample_timeout_s = float(sample_timeout_s)
+        self.deploy_timeout_s = float(deploy_timeout_s)
+        self.deploy_poll_s = float(deploy_poll_s)
+        self.ready_timeout_s = float(ready_timeout_s)
+        self.ready_poll_s = float(ready_poll_s)
+        self.ckpt_poll_attempts = max(1, int(ckpt_poll_attempts))
+        self.ckpt_poll_s = float(ckpt_poll_s)
+        self.max_connections = int(max_connections)
+        self._sleep = sleep_fn
+        self._headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        self._owns_ctrl = ctrl_client is None
+        self._ctrl = ctrl_client if ctrl_client is not None else sdk.FireworksClient(api_key=api_key)
+        self._owns_http = http_client is None
+        self._http = (
+            http_client
+            if http_client is not None
+            else httpx.Client(timeout=httpx.Timeout(60.0))
+        )
+
+        # Rolling slot state — ONLY tracks temporary deployedModels/models created by this deployer
+        self.current_dm_id: str | None = None
+        self.current_dm_name: str | None = None
+        self.current_model_id: str | None = None
+        self.current_model_name: str | None = None
+        self.current_step: int | None = None
+
+        self.kept_models: list[str] = []
+        self.deleted_models: list[str] = []
+        self.deleted_deployed_models: list[str] = []
+        self._promoted_ckpt_names: set[str] = set()
+
+    def close(self) -> None:
+        if self._owns_http:
+            self._http.close()
+        if self._owns_ctrl and hasattr(self._ctrl, "close"):
+            self._ctrl.close()
+
+    def model_id_for_step(self, step: int) -> str:
+        return f"{self.rolling_prefix}-s{step:02d}"
+
+    def make_sampler(self, model_name: str) -> ServerlessSMISampler:
+        return ServerlessSMISampler(
+            model_name=model_name,
+            api_key=self.api_key,
+            base_url=self.completions_url,
+            timeout_s=self.sample_timeout_s,
+            max_connections=self.max_connections,
+            sleep_fn=self._sleep,
+        )
+
+    def make_init_sampler(self) -> ServerlessSMISampler:
+        if not self.init_model:
+            raise ValueError("init_model is not set on ServerlessSMIRollingDeployer")
+        return self.make_sampler(self.init_model)
+
+    def _find_promotable_checkpoint(self, ckpt_path: str, ckpt_label: str) -> dict[str, Any]:
+        """Poll session checkpoints until the newly saved sampler checkpoint appears as promotable."""
+        target_id = ckpt_path.rstrip("/").rsplit("/", 1)[-1] if ckpt_path else ckpt_label
+        last_cands: list[dict[str, Any]] = []
+
+        for attempt in range(1, self.ckpt_poll_attempts + 1):
+            ckpts = self._ctrl.list_training_session_checkpoints(self.session_name)
+            cands = [c for c in ckpts if c.get("promotable")]
+            last_cands = cands
+            if cands:
+                # Prefer exact match on the saved checkpoint label/suffix
+                for cand in cands:
+                    cname = str(cand.get("name") or "")
+                    cid = cname.rstrip("/").rsplit("/", 1)[-1]
+                    if cid in (target_id, ckpt_label) or cname.endswith(f"/{ckpt_label}"):
+                        return cand
+                # If no exact label match on final attempt, fall back to newest unpromoted checkpoint
+                if attempt == self.ckpt_poll_attempts:
+                    unpromoted = [c for c in cands if c.get("name") not in self._promoted_ckpt_names]
+                    pool = unpromoted or cands
+                    return max(
+                        pool,
+                        key=lambda row: datetime.fromisoformat(
+                            str(row.get("createTime", "1970-01-01T00:00:00Z")).replace("Z", "+00:00")
+                        ),
+                    )
+            if attempt < self.ckpt_poll_attempts:
+                self._sleep(self.ckpt_poll_s)
+
+        raise RuntimeError(
+            f"No promotable checkpoint matching {target_id!r} found in session {self.session_name} "
+            f"(saw {len(last_cands)} promotable candidate(s))"
+        )
+
+    def wait_model_ready(self, full_model_name: str) -> dict[str, Any]:
+        """Poll ``GET /v1/{full_model_name}`` until ``state == 'READY'``."""
+        norm_name, _ = _normalize_model_resource(self.account_id, full_model_name)
+        url = f"{self.api_base_url}/v1/{norm_name}"
+        deadline = time.monotonic() + self.ready_timeout_s
+        last_state: str | None = None
+        while True:
+            resp = self._http.get(url, headers=self._headers, timeout=30.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                last_state = str(data.get("state") or "")
+                if last_state == "READY":
+                    return data
+                if last_state in ("FAILED", "ERROR", "DELETED"):
+                    raise RuntimeError(f"Model {norm_name} entered terminal state {last_state}: {data}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Timed out after {self.ready_timeout_s:.0f}s waiting for model {norm_name} READY (last_state={last_state})"
+                )
+            self._sleep(self.ready_poll_s)
+
+    def unload_deployed_model(self, dm_id_or_name: str) -> None:
+        """Unload a Serverless SMI ``deployedModel`` so the 3-slot limit is never exceeded."""
+        full_dm_name, dm_id = _normalize_dm_resource(self.account_id, dm_id_or_name)
+        url = f"{self.api_base_url}/v1/accounts/{self.account_id}/deployedModels/{dm_id}"
+        resp = self._http.delete(url, headers=self._headers, timeout=30.0)
+        if resp.status_code not in (200, 202, 204, 404):
+            raise RuntimeError(
+                f"Failed to DELETE {full_dm_name} (HTTP {resp.status_code}): {(resp.text or '')[:300]}"
+            )
+        # If Fireworks marks it DELETING asynchronously, wait briefly until slot clears
+        if resp.status_code in (200, 202) and resp.text:
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            if str(body.get("state") or "") == "DELETING":
+                deadline = time.monotonic() + 60.0
+                while time.monotonic() < deadline:
+                    gr = self._http.get(url, headers=self._headers, timeout=20.0)
+                    if gr.status_code == 404:
+                        break
+                    if gr.status_code == 200 and str(gr.json().get("state") or "") != "DELETING":
+                        break
+                    self._sleep(1.5)
+        self.deleted_deployed_models.append(dm_id)
+
+    def deploy_serverless_model(self, full_model_name: str) -> tuple[str, str]:
+        """Deploy ``full_model_name`` onto Serverless SMI and poll until ``state == 'DEPLOYED'``."""
+        norm_model, _ = _normalize_model_resource(self.account_id, full_model_name)
+        post_url = f"{self.api_base_url}/v1/accounts/{self.account_id}/deployedModels"
+        payload = {"model": norm_model, "serverless": True}
+
+        resp: httpx.Response | None = None
+        for attempt in range(1, 6):
+            resp = self._http.post(post_url, headers=self._headers, json=payload, timeout=30.0)
+            if resp.status_code in (200, 201):
+                break
+            if resp.status_code in (409, 429, 502, 503, 504) and attempt < 5:
+                self._sleep(min(15.0, 2.0 * attempt))
+                continue
+            raise RuntimeError(
+                f"Failed to deploy {norm_model} on Serverless SMI (HTTP {resp.status_code}): {(resp.text or '')[:300]}"
+            )
+        assert resp is not None
+        raw_dm_name = str(resp.json().get("name") or "")
+        if not raw_dm_name:
+            raise RuntimeError(f"deployedModels POST returned no 'name' for {norm_model}: {resp.text[:300]}")
+        full_dm_name, dm_id = _normalize_dm_resource(self.account_id, raw_dm_name)
+        poll_url = f"{self.api_base_url}/v1/accounts/{self.account_id}/deployedModels/{dm_id}"
+
+        deadline = time.monotonic() + self.deploy_timeout_s
+        last_state: str | None = None
+        while True:
+            gr = self._http.get(poll_url, headers=self._headers, timeout=30.0)
+            if gr.status_code == 200:
+                body = gr.json()
+                last_state = str(body.get("state") or "")
+                if last_state == "DEPLOYED":
+                    return full_dm_name, dm_id
+                if last_state in ("FAILED", "ERROR", "DELETED"):
+                    raise RuntimeError(
+                        f"DeployedModel {full_dm_name} entered terminal state {last_state}: {body}"
+                    )
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Timed out after {self.deploy_timeout_s:.0f}s waiting for {full_dm_name} DEPLOYED (last_state={last_state})"
+                )
+            self._sleep(self.deploy_poll_s)
+
+    def delete_model(self, model_id_or_name: str) -> None:
+        """Delete a temporary promoted model (refuses to ever delete ``init_model``)."""
+        full_name, model_id = _normalize_model_resource(self.account_id, model_id_or_name)
+        if self.init_model and full_name == self.init_model:
+            return
+        url = f"{self.api_base_url}/v1/accounts/{self.account_id}/models/{model_id}"
+        resp = self._http.delete(url, headers=self._headers, timeout=30.0)
+        if resp.status_code not in (200, 202, 204, 404):
+            raise RuntimeError(
+                f"Failed to DELETE model {full_name} (HTTP {resp.status_code}): {(resp.text or '')[:300]}"
+            )
+        self.deleted_models.append(model_id)
+
+    def swap_after_step(self, *, trainer: Any, step: int) -> ServerlessSMISampler:
+        """Save, promote, swap Serverless SMI slot, clean up previous temporary model, and return a new sampler."""
+        # 1. Save sampler weights
+        ckpt_label = f"rl-smi-s{step:02d}"
+        snap = trainer.save_weights_for_sampler(ckpt_label).result()
+        ckpt_path = getattr(snap, "path", str(snap))
+
+        # 2. Promote checkpoint to {prefix}-s{step:02d}
+        output_model_id = self.model_id_for_step(step)
+        promotable = self._find_promotable_checkpoint(ckpt_path, ckpt_label)
+        model_info = self._ctrl.promote_session_checkpoint(
+            name=promotable["name"],
+            output_model_id=output_model_id,
+            base_model=self.base_model,
+        )
+        self._promoted_ckpt_names.add(str(promotable["name"]))
+        raw_model_name = str(model_info.get("name") or output_model_id)
+        full_model_name, resolved_model_id = _normalize_model_resource(self.account_id, raw_model_name)
+
+        # 3. Wait until promoted model is READY
+        if str(model_info.get("state") or "") != "READY":
+            self.wait_model_ready(full_model_name)
+
+        # 4. Unload previous temporary rolling deployedModel BEFORE deploying new one (never exceeds 3-slot limit!)
+        prev_dm_id = self.current_dm_id
+        prev_model_id = self.current_model_id
+        prev_model_name = self.current_model_name
+        prev_step = self.current_step
+
+        if prev_dm_id is not None:
+            self.unload_deployed_model(prev_dm_id)
+            self.current_dm_id = None
+            self.current_dm_name = None
+
+        # 5-6. Deploy new model onto Serverless SMI and poll until DEPLOYED
+        dm_name, dm_id = self.deploy_serverless_model(full_model_name)
+        self.current_dm_name = dm_name
+        self.current_dm_id = dm_id
+        self.current_model_id = resolved_model_id
+        self.current_model_name = full_model_name
+        self.current_step = step
+
+        # 7. Delete previous temporary model unless its step is in keep_steps or it is init_model
+        if prev_model_id is not None and prev_model_name != self.init_model:
+            if prev_step is not None and prev_step in self.keep_steps:
+                if prev_model_name and prev_model_name not in self.kept_models:
+                    self.kept_models.append(prev_model_name)
+            else:
+                self.delete_model(prev_model_id)
+
+        # 8. Return fresh ServerlessSMISampler for step + 1
+        return self.make_sampler(full_model_name)
+
+    def finalize(self, *, final_model_name: str | None = None) -> dict[str, Any]:
+        """Leave the final promoted model cleanly deployed (if one was promoted) and summarize SMI state."""
+        norm_final: str | None = (
+            _normalize_model_resource(self.account_id, final_model_name)[0]
+            if final_model_name
+            else None
+        )
+        try:
+            if (
+                norm_final is not None
+                and self.current_dm_id is not None
+                and self.current_model_name != norm_final
+            ):
+                prev_dm_id = self.current_dm_id
+                prev_model_id = self.current_model_id
+                prev_model_name = self.current_model_name
+                prev_step = self.current_step
+
+                self.wait_model_ready(norm_final)
+                self.unload_deployed_model(prev_dm_id)
+                self.current_dm_id = None
+                self.current_dm_name = None
+
+                dm_name, dm_id = self.deploy_serverless_model(norm_final)
+                self.current_dm_name = dm_name
+                self.current_dm_id = dm_id
+                self.current_model_name = norm_final
+                self.current_model_id = _normalize_model_resource(self.account_id, norm_final)[1]
+
+                if prev_model_id is not None and prev_model_name != self.init_model:
+                    if prev_step is not None and prev_step in self.keep_steps:
+                        if prev_model_name and prev_model_name not in self.kept_models:
+                            self.kept_models.append(prev_model_name)
+                    else:
+                        self.delete_model(prev_model_id)
+            elif (
+                self.current_model_name is not None
+                and self.current_step is not None
+                and self.current_step in self.keep_steps
+                and self.current_model_name not in self.kept_models
+            ):
+                self.kept_models.append(self.current_model_name)
+
+            return {
+                "deployed_model": self.current_model_name or self.init_model,
+                "deployed_model_resource": self.current_dm_name,
+                "deployed_step": self.current_step,
+                "init_model": self.init_model,
+                "final_promoted_model": norm_final,
+                "kept_models": list(self.kept_models),
+                "deleted_models": list(self.deleted_models),
+                "deleted_deployed_models": list(self.deleted_deployed_models),
+            }
+        finally:
+            self.close()
+
+
 # --------------------------------------------------------------------------- multi-turn rollout worker
 
 
 def _sample_one_turn(
-    sampling_client: sdk.FiretitanSamplingClient,
+    sampling_client: Any,
     prompt_ids: list[int],
     *,
     max_tokens: int,
@@ -889,19 +1580,29 @@ def _sample_one_turn(
         stop=stop_strings,
         seed=seed,
     )
+    # ServerlessSMISampler already manages HTTP retry/backoff internally and should fail fast on data errors
+    attempts = 1 if isinstance(sampling_client, ServerlessSMISampler) else max(1, int(max_retries))
     last_exc: Exception | None = None
     res = None
-    for attempt in range(1, max_retries + 1):
+    for attempt in range(1, attempts + 1):
         try:
-            res = sampling_client.sample(
-                prompt=sdk.ModelInput.from_ints(prompt_ids),
-                num_samples=1,
-                sampling_params=params,
-            ).result(timeout=timeout_s)
+            if isinstance(sampling_client, ServerlessSMISampler):
+                res = sampling_client.sample(
+                    prompt=sdk.ModelInput.from_ints(prompt_ids),
+                    num_samples=1,
+                    sampling_params=params,
+                    timeout_s=timeout_s,
+                ).result(timeout=timeout_s)
+            else:
+                res = sampling_client.sample(
+                    prompt=sdk.ModelInput.from_ints(prompt_ids),
+                    num_samples=1,
+                    sampling_params=params,
+                ).result(timeout=timeout_s)
             break
         except Exception as exc:
             last_exc = exc
-            if attempt < max_retries:
+            if attempt < attempts:
                 time.sleep(min(20.0, 2.5 * attempt))
     if res is None:
         raise RuntimeError(f"sampler_error: {type(last_exc).__name__}: {last_exc}") from last_exc
@@ -1820,13 +2521,26 @@ def _promote_latest_checkpoint(
     session_name: str,
     output_model_id: str,
     base_model: str,
+    preferred_label: str | None = None,
 ) -> dict[str, Any] | None:
     ctrl = sdk.FireworksClient(api_key=api_key)
     promotable = None
-    for _ in range(10):
+    for attempt in range(1, 11):
         ckpts = ctrl.list_training_session_checkpoints(session_name)
         cands = [c for c in ckpts if c.get("promotable")]
         if cands:
+            if preferred_label:
+                matched = [
+                    c
+                    for c in cands
+                    if str(c.get("name") or "").rstrip("/").rsplit("/", 1)[-1] == preferred_label
+                ]
+                if matched:
+                    promotable = matched[0]
+                    break
+                if attempt < 10:
+                    time.sleep(2.0)
+                    continue
             promotable = max(
                 cands,
                 key=lambda row: datetime.fromisoformat(row["createTime"].replace("Z", "+00:00")),
@@ -1891,7 +2605,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--init-sampler",
         default=None,
-        help="Optional sampler snapshot path for step 1 (if omitted, saves a session-scoped snapshot before step 1)",
+        help="Optional sampler snapshot path for step 1 (if omitted, saves a session-scoped snapshot before step 1; optional when --sampler-backend serverless_smi --smi-init-model is set)",
+    )
+    parser.add_argument(
+        "--sampler-backend",
+        default="training_sampler",
+        choices=["training_sampler", "serverless_smi"],
+        help="On-policy sampling backend: training_sampler (FiretitanSamplingClient) or serverless_smi (/inference/v1/completions with rolling LoRA swaps)",
+    )
+    parser.add_argument(
+        "--smi-init-model",
+        default=None,
+        help="Optional full Fireworks model name already deployed on Serverless SMI for step 1 (e.g. accounts/train-wreck/models/infer-climb-glm53-restem-v3)",
+    )
+    parser.add_argument(
+        "--smi-rolling-prefix",
+        default=None,
+        help="Model ID prefix for per-step promoted LoRAs on Serverless SMI (creates {prefix}-s{step:02d})",
+    )
+    parser.add_argument(
+        "--smi-keep-steps",
+        default=None,
+        help="Optional comma-separated step numbers whose promoted Serverless SMI models are NOT deleted after swapping (e.g. '6,12')",
     )
     parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--alpha", type=int, default=32)
@@ -2008,6 +2743,14 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         raise ValueError("--sft-replay-batch must be > 0")
     if args.sft_replay_lr_scale < 0.0:
         raise ValueError("--sft-replay-lr-scale must be >= 0.0")
+    smi_keep_steps = parse_keep_steps_arg(args.smi_keep_steps)
+    if args.smi_rolling_prefix is not None:
+        probe_id = f"{args.smi_rolling_prefix}-s01"
+        if not _MODEL_ID_RE.match(probe_id):
+            raise ValueError(
+                f"Invalid --smi-rolling-prefix {args.smi_rolling_prefix!r}: "
+                f"{probe_id!r} is not a valid Fireworks model ID (1-63 chars, lowercase a-z, 0-9, hyphen)"
+            )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.out_dir / "rl_log.jsonl"
@@ -2100,6 +2843,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         "alpha": args.alpha,
         "init_state": args.init_state,
         "init_adapter": args.init_adapter,
+        "sampler_backend": args.sampler_backend,
+        "smi_init_model": args.smi_init_model,
+        "smi_rolling_prefix": args.smi_rolling_prefix,
+        "smi_keep_steps": sorted(smi_keep_steps),
         "steps": args.steps,
         "tasks_per_step": args.tasks_per_step,
         "group_size": args.group_size,
@@ -2130,6 +2877,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         grad_acc_norm = sdk.GradAccNormalization.NUM_LOSS_TOKENS
     elif args.grad_acc_norm == "num_sequences":
         grad_acc_norm = sdk.GradAccNormalization.NUM_SEQUENCES
+
+    smi_deployer: ServerlessSMIRollingDeployer | None = None
+    smi_sampler: ServerlessSMISampler | None = None
+    final_promoted_model_name: str | None = None
 
     try:
         trainer = svc.create_lora_training_client(
@@ -2167,10 +2918,52 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             print(f"      Warm-start load_adapter OK in {time.monotonic() - t_load:.1f}s -> {load_res}")
             summary["warm_start_ok"] = True
 
+        # Prepare Serverless SMI rolling deployer & step-1 sampler when --sampler-backend serverless_smi
+        if args.sampler_backend == "serverless_smi":
+            account_id = _extract_account_id(
+                api_key,
+                session_name=session_name,
+                init_model=args.smi_init_model,
+            )
+            smi_prefix = (
+                args.smi_rolling_prefix
+                if args.smi_rolling_prefix
+                else _sanitize_model_id_prefix(f"infer-climb-rl-{int(time.time())}")
+            )
+            summary["smi_rolling_prefix"] = smi_prefix
+            smi_deployer = ServerlessSMIRollingDeployer(
+                api_key=api_key,
+                account_id=account_id,
+                session_name=session_name,
+                base_model=args.base_model,
+                rolling_prefix=smi_prefix,
+                init_model=args.smi_init_model,
+                keep_steps=smi_keep_steps,
+                sample_timeout_s=min(180.0, float(args.sample_timeout_s)),
+                max_connections=max(32, args.sample_workers * 2),
+            )
+            if args.smi_init_model:
+                smi_sampler = smi_deployer.make_init_sampler()
+                print(
+                    f"      Serverless SMI backend ready | step-1 model={smi_sampler.model_name} "
+                    f"(rolling_prefix={smi_prefix}, keep_steps={sorted(smi_keep_steps)})"
+                )
+            elif args.steps > 0:
+                t_init_smi = time.monotonic()
+                print(
+                    f"      Serverless SMI backend: deploying initial weights "
+                    f"({smi_deployer.model_id_for_step(args.step_offset)})..."
+                )
+                smi_sampler = smi_deployer.swap_after_step(trainer=trainer, step=args.step_offset)
+                print(
+                    f"      Serverless SMI init model deployed in {time.monotonic() - t_init_smi:.1f}s -> "
+                    f"{smi_sampler.model_name}"
+                )
+
         # 4. Start Modal L4 executor once for the whole RL run
         print(
             f"[4/4] Starting ModalKernelExecutor(gpu={args.gpu}, use_deployed={not args.ephemeral_modal}) "
-            f"and running {args.steps} on-policy RL steps..."
+            f"and running {args.steps} on-policy RL steps (sampler_backend={args.sampler_backend})..."
         )
         with ModalKernelExecutor(
             gpu=args.gpu,
@@ -2198,16 +2991,23 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 )
 
                 # Step 4.1: Publish current weights for strictly on-policy sampling
-                if step == 1 and args.init_sampler:
-                    sampler_path = args.init_sampler
+                close_sampler_after_rollout = False
+                if args.sampler_backend == "serverless_smi":
+                    assert smi_sampler is not None
+                    sampling_client: Any = smi_sampler
+                    sampler_path = smi_sampler.model_name
                 else:
-                    snap = trainer.save_weights_for_sampler(f"rl-step-{global_step:03d}").result()
-                    sampler_path = getattr(snap, "path", str(snap))
+                    if step == 1 and args.init_sampler:
+                        sampler_path = args.init_sampler
+                    else:
+                        snap = trainer.save_weights_for_sampler(f"rl-step-{global_step:03d}").result()
+                        sampler_path = getattr(snap, "path", str(snap))
 
-                sampling_client = svc.create_sampling_client(
-                    model_path=sampler_path,
-                    training_client=trainer,
-                )
+                    sampling_client = svc.create_sampling_client(
+                        model_path=sampler_path,
+                        training_client=trainer,
+                    )
+                    close_sampler_after_rollout = True
 
                 # Step 4.2: Synchronized wave-batched multi-turn rollouts & Modal L4 bursts
                 batch_tasks = _next_batch_tasks(args.tasks_per_step)
@@ -2241,7 +3041,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                         kb_hardware=executor.gpu,
                     )
                 finally:
-                    sampling_client.close()
+                    if close_sampler_after_rollout:
+                        sampling_client.close()
                 rollout_wall_s = time.monotonic() - rollout_t0
 
                 # Write per-step rollout log for debugging/analysis
@@ -2513,6 +3314,22 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     if is_final_step:
                         saved_final_checkpoint = True
 
+                # Rolling Serverless SMI swap for next step (strictly on-policy, <= 1 rolling slot)
+                smi_swap_wall_s: float | None = None
+                if args.sampler_backend == "serverless_smi" and step < args.steps:
+                    assert smi_deployer is not None
+                    if not skipped_optim or global_step in smi_keep_steps:
+                        if smi_sampler is not None:
+                            smi_sampler.close()
+                        swap_t0 = time.monotonic()
+                        smi_sampler = smi_deployer.swap_after_step(trainer=trainer, step=global_step)
+                        smi_swap_wall_s = time.monotonic() - swap_t0
+                        step_rec["smi_next_model"] = smi_sampler.model_name
+                        step_rec["smi_swap_wall_s"] = round(smi_swap_wall_s, 2)
+                        step_rec["wall_s"] = round(time.monotonic() - step_t0, 2)
+                    else:
+                        step_rec["smi_swap_skipped"] = True
+
                 with log_path.open("a", encoding="utf-8") as lf:
                     lf.write(json.dumps(step_rec, ensure_ascii=False) + "\n")
                 summary["steps_log"].append(step_rec)
@@ -2523,6 +3340,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     else ""
                 )
                 kb_str = f" kb_q={step_rec['kb_queries']}" if args.mixed_kb_prob > 0.0 else ""
+                smi_str = f" smi_swap={smi_swap_wall_s:.1f}s" if smi_swap_wall_s is not None else ""
                 print(
                     f"      step {global_step}/{total_schedule_steps}: "
                     f"mean_r={step_rec['mean_reward']} keep={step_rec['keep_rate']:.2f} "
@@ -2530,12 +3348,12 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     f"mean_sp={step_rec['mean_speedup']:.3f}x "
                     f"groups={valid_groups}/{args.tasks_per_step} datums={len(datums)} "
                     f"toks={comp_tokens_trained} lr={lr_cur:.2e}{sft_str}{kb_str} "
-                    f"(rollout={rollout_wall_s:.1f}s train={train_wall_s:.1f}s)"
+                    f"(rollout={rollout_wall_s:.1f}s train={train_wall_s:.1f}s{smi_str})"
                 )
 
         # Fallback final checkpoint save (e.g. if --steps 0)
+        final_global_step = args.step_offset + args.steps
         if not saved_final_checkpoint:
-            final_global_step = args.step_offset + args.steps
             final_snap = trainer.save_weights_for_sampler("rl-final").result()
             final_state = trainer.save_state(f"rl-state-step-{final_global_step:03d}").result()
             summary["final_sampler_path"] = getattr(final_snap, "path", str(final_snap))
@@ -2551,18 +3369,49 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                 }
             )
 
-        if args.promote_model_id and session_name:
-            print(f"      Promoting latest checkpoint to '{args.promote_model_id}'...")
+        final_promote_id: str | None = args.promote_model_id
+        if (
+            final_promote_id is None
+            and args.sampler_backend == "serverless_smi"
+            and smi_deployer is not None
+            and final_global_step in smi_keep_steps
+        ):
+            final_promote_id = smi_deployer.model_id_for_step(final_global_step)
+
+        if final_promote_id and session_name:
+            print(f"      Promoting latest checkpoint to '{final_promote_id}'...")
             promoted = _promote_latest_checkpoint(
                 api_key=api_key,
                 session_name=session_name,
-                output_model_id=args.promote_model_id,
+                output_model_id=final_promote_id,
                 base_model=args.base_model,
+                preferred_label="rl-final",
             )
             if promoted:
                 summary["promoted_model"] = promoted
-                print(f"      Promoted -> {promoted.get('name')} ({promoted.get('state')})")
+                final_promoted_model_name = promoted.get("name")
+                print(f"      Promoted -> {final_promoted_model_name} ({promoted.get('state')})")
     finally:
+        if smi_sampler is not None:
+            try:
+                smi_sampler.close()
+            except Exception:
+                pass
+        if smi_deployer is not None:
+            try:
+                smi_status = smi_deployer.finalize(final_model_name=final_promoted_model_name)
+                summary["smi_status"] = smi_status
+                print(
+                    f"      Serverless SMI finalized | deployed={smi_status.get('deployed_model')} "
+                    f"(dm={smi_status.get('deployed_model_resource')}) | "
+                    f"kept={smi_status.get('kept_models')} | deleted={len(smi_status.get('deleted_models') or [])}"
+                )
+            except Exception as exc:
+                summary["smi_finalize_error"] = f"{type(exc).__name__}: {exc}"
+                print(
+                    f"      Warning: Serverless SMI finalize error ({type(exc).__name__}: {exc}); "
+                    f"current_deployed={smi_deployer.current_model_name} (dm={smi_deployer.current_dm_name})"
+                )
         if args.delete_session_on_exit:
             try:
                 sid = svc.training_session_id

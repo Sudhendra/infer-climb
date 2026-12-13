@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Generate clean figures, hero card, and complete v2 scoreboard for infer-climb.
+"""Generate clean figures, hero card, and complete v3 scoreboard for infer-climb.
 
 Reads directly from:
-  - results/scoreboard_v2_complete.json (all 19 verified evaluation arms)
+  - results/scoreboard_v3_complete.json (all 23 verified evaluation arms)
   - runs/rl_v1_inkling2s/rl_log.jsonl (16-step live-GPU RL log)
 
-Pass --rebuild-scoreboard to recompute results/scoreboard_v2_complete.json
-from raw run logs under runs/pilot_l4_v1/ and runs/day3_signal/.
+Pass --rebuild-scoreboard to recompute results/scoreboard_v3_complete.json
+from raw run logs under runs/pilot_l4_v1/, runs/day3_signal/, and runs/eval_v3/.
 
 Writes:
-  - results/scoreboard_v2_complete.json (on --rebuild-scoreboard or if missing)
+  - results/scoreboard_v3_complete.json (on --rebuild-scoreboard or if missing)
   - assets/plots/hero_x_card.{png,svg}
   - assets/plots/fig1_pareto_frontier.{png,svg}
   - assets/plots/fig2_per_task_l2_speedups.{png,svg}
@@ -41,13 +41,13 @@ PILOT_DIR = REPO_ROOT / "runs" / "pilot_l4_v1"
 TRAP_DIR = REPO_ROOT / "runs" / "day3_signal"
 RL_INKLING_LOG = REPO_ROOT / "runs" / "rl_v1_inkling2s" / "rl_log.jsonl"
 RESULTS_DIR = REPO_ROOT / "results"
-SCOREBOARD_V2_PATH = RESULTS_DIR / "scoreboard_v2_complete.json"
+SCOREBOARD_V3_PATH = RESULTS_DIR / "scoreboard_v3_complete.json"
 OUT_DIR = REPO_ROOT / "assets" / "plots"
 
 OUTLIER_TASK_ID = "kb-l2-014-14_Gemm_Divide_Sum_Scaling"
 OUTLIER_FOOTNOTE = (
-    "Note: Excludes 1 algebraic shortcut outlier (task #14, GEMM-to-GEMV rewrite, "
-    "12.5×–90.8×); 20-task totals reported in README table."
+    "Note: 19 GPU ops exclude 1 algebraic GEMM-to-GEMV outlier (task #14, 12.5×–90.8×); "
+    "20-op totals are reported in the README and scoreboard JSON."
 )
 
 # Okabe-Ito colorblind-safe palette
@@ -83,9 +83,9 @@ PRICING_USD_PER_1M: dict[str, dict[str, float]] = {
     "Gemini 4 Neon": {"input": 3.00, "output": 15.00},
 }
 
-# All 19 verified single-run (60-row) arms across 4 models
-ARM_SPECS_V2: list[dict[str, Any]] = [
-    # --- GLM-5.3-Flash (7 arms) ---
+# All 23 verified single-run (60-row) arms across 4 models (19 v2 arms + 4 v3 arms)
+ARM_SPECS_V3: list[dict[str, Any]] = [
+    # --- GLM-5.3-Flash (7 v2 arms) ---
     {
         "id": "glm53__A_base",
         "model": "GLM-5.3-Flash",
@@ -298,6 +298,51 @@ ARM_SPECS_V2: list[dict[str, Any]] = [
         "pilot_file": "runs/pilot_l4_v1/neon4_B_lxe_method.jsonl",
         "trap_file": "runs/day3_signal/neon4_B_lxe_traps.json",
     },
+    # --- GLM-5.3-Flash Sprint v3 (4 newly verified arms) ---
+    {
+        "id": "glm53__D_restem_v3",
+        "model": "GLM-5.3-Flash",
+        "category": "open_moe",
+        "arm": "D_restem_v3",
+        "arm_short": "D_restem_v3",
+        "method_label": "+ReST-EM v3 (mixed SFT, bare)",
+        "primary_slot": None,
+        "pilot_file": "runs/eval_v3/glm53_restem_v3_bare.jsonl",
+        "trap_file": "runs/eval_v3/glm53_restem_v3_traps.json",
+    },
+    {
+        "id": "glm53__D_restem_v3_kb",
+        "model": "GLM-5.3-Flash",
+        "category": "open_moe",
+        "arm": "D_restem_v3_kb",
+        "arm_short": "D_restem_v3_kb",
+        "method_label": "+ReST-EM v3 (mixed SFT, +Prompt & KB)",
+        "primary_slot": None,
+        "pilot_file": "runs/eval_v3/glm53_restem_v3_kb.jsonl",
+        "trap_file": None,
+    },
+    {
+        "id": "glm53__D_rl_gspo_v3",
+        "model": "GLM-5.3-Flash",
+        "category": "open_moe",
+        "arm": "D_rl",
+        "arm_short": "D_gspo_v3",
+        "method_label": "+RL (GSPO v3 + SFT Replay, bare)",
+        "primary_slot": None,
+        "pilot_file": "runs/eval_v3/glm53_gspo_v3_bare.jsonl",
+        "trap_file": "runs/eval_v3/glm53_gspo_v3_traps.json",
+    },
+    {
+        "id": "glm53__D_rl_gspo_v3_kb",
+        "model": "GLM-5.3-Flash",
+        "category": "open_moe",
+        "arm": "D_rl_kb",
+        "arm_short": "D_gspo_v3_kb",
+        "method_label": "+RL (GSPO v3 + SFT Replay, +Prompt & KB)",
+        "primary_slot": None,
+        "pilot_file": "runs/eval_v3/glm53_gspo_v3_kb.jsonl",
+        "trap_file": None,
+    },
 ]
 
 ARM_PLAIN = {
@@ -380,11 +425,11 @@ def compute_best_speedups_from_jsonl(path: Path) -> dict[str, float]:
     return dict(by_task)
 
 
-def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]:
-    """Compute all 19 verified v2 arms directly from raw pilot JSONLs and trap JSONs."""
+def build_v3_scoreboard(write_path: Path = SCOREBOARD_V3_PATH) -> dict[str, Any]:
+    """Compute all 23 verified v3 arms directly from raw pilot JSONLs and triage JSONs."""
     arms_out: list[dict[str, Any]] = []
 
-    for spec in ARM_SPECS_V2:
+    for spec in ARM_SPECS_V3:
         model = spec["model"]
         pricing = PRICING_USD_PER_1M[model]
         pin, pout = pricing["input"], pricing["output"]
@@ -425,6 +470,8 @@ def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]
         est_cost_usd = (prompt_tokens * pin + completion_tokens * pout) / 1e6
 
         kept = sum(1 for r in rows if r.get("kept"))
+        invalid_turns = sum(1 for r in rows if r.get("outcome") == "invalid")
+        error_turns = sum(1 for r in rows if r.get("outcome") == "error")
         truncated = sum(1 for r in rows if r.get("finish_reason") == "length")
         kb_errors = sum(1 for r in rows if r.get("kb_error"))
 
@@ -472,6 +519,8 @@ def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]
                 "ge_3p0": sum(1 for v in all_vals if v >= 3.0),
                 "wins": sum(1 for v in all_vals if v > 1.0),
                 "kept": kept,
+                "invalid_turns": invalid_turns,
+                "error_turns": error_turns,
                 "total_turns": len(rows),
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -486,7 +535,7 @@ def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]
         )
 
     payload: dict[str, Any] = {
-        "schema_version": "scoreboard_v2_complete",
+        "schema_version": "scoreboard_v3_complete",
         "benchmark": {
             "pilot": "benchmarks/kernelbench_pilot_20.jsonl",
             "pilot_tasks": 20,
@@ -494,19 +543,48 @@ def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]
             "gpu": "NVIDIA L4 (Modal)",
             "aa_band": 0.005,
             "outlier_task_id": OUTLIER_TASK_ID,
-            "traps": "traps/okc_trap_suite_v1.jsonl",
-            "trap_cases": 30,
-            "trap_repeats": 3,
+            "triage_suite": "traps/okc_trap_suite_v1.jsonl",
+            "triage_cases": 30,
+            "triage_repeats": 3,
         },
         "champions": {
+            "overall_open_weight": {
+                "arm_id": "inkling2s__D_rl_gspo12",
+                "adapter": "infer-climb-inkling2s-gspo-v2",
+                "summary": "2.06x 19-op / 2.97x fused L2 at $0.13 (beats cold Opus 5.5 2.84x and cold Gemini 4 Neon 2.70x on L2 at 22-57x lower cost)",
+            },
             "Inkling-2-Small": "inkling2s__D_rl_gspo12",
             "GLM-5.3-Flash": "glm53__D_rl_cispo_v1",
+            "GLM-5.3-Flash_bare_fused": {
+                "arm_id": "glm53__D_rl_cispo_v1",
+                "adapter": "infer-climb-glm53-rl-v1",
+                "summary": "Best bare fused L2 (2.71x) and bare overall (1.81x) on GLM-5.3-Flash",
+            },
+            "GLM-5.3-Flash_overall_kb": {
+                "arm_id": "glm53__D_rl_gspo6_kb",
+                "adapter": "infer-climb-glm53-gspo6-v2",
+                "summary": "Best GLM-5.3-Flash overall (1.82x 19-op / 1.97x all-20 under +Prompt & KB) and best bare single-op L1 (2.00x)",
+            },
             "GLM-5.3-Flash_single_op": "glm53__D_rl_gspo6",
+            "GLM-5.3-Flash_zero_shift_cheapest": {
+                "arm_id": "glm53__D_restem_v3",
+                "adapter": "infer-climb-glm53-restem-v3",
+                "summary": "Zero prompt shift (1.75x bare = 1.75x +KB, 2.23x L2 under +KB) at $0.069/run",
+            },
+            "GLM-5.3-Flash_triage": {
+                "arm_id": "glm53__D_rl_gspo_v3",
+                "adapter": "infer-climb-glm53-gspo-v3",
+                "summary": "Recovers unseen Hopper triage to 93.3% (0 cutoffs), tying Claude Opus 5.5 and Gemini 4 Neon",
+            },
         },
         "notes": {
             "dapo12_dedup": (
                 "inkling2s_D_rl_v2_dapo12_clean.jsonl is the clean 60-row single run (Run 2) "
                 "extracted from inkling2s_D_rl_v2_dapo12.jsonl (114 rows from concurrent pre-restart + resumed writes)."
+            ),
+            "v3_sprint": (
+                "Appends 4 verified GLM-5.3-Flash v3 runs (ReST-EM v3 bare/+KB and Serverless SMI GSPO RL v3 + SFT Replay bare/+KB) "
+                "computed directly from runs/eval_v3/."
             ),
         },
         "pricing_usd_per_1m": PRICING_USD_PER_1M,
@@ -519,9 +597,9 @@ def build_v2_scoreboard(write_path: Path = SCOREBOARD_V2_PATH) -> dict[str, Any]
 
 
 def load_scoreboard(rebuild: bool = False) -> dict[str, Any]:
-    if rebuild or not SCOREBOARD_V2_PATH.exists():
-        return build_v2_scoreboard(SCOREBOARD_V2_PATH)
-    return json.loads(SCOREBOARD_V2_PATH.read_text(encoding="utf-8"))
+    if rebuild or not SCOREBOARD_V3_PATH.exists():
+        return build_v3_scoreboard(SCOREBOARD_V3_PATH)
+    return json.loads(SCOREBOARD_V3_PATH.read_text(encoding="utf-8"))
 
 
 def index_by_id(sb: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1272,6 +1350,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         by_id["glm53__B_lxe"],
         by_id["glm53__C_baked"],
         by_id["glm53__D_rl_cispo_v1"],
+        by_id["glm53__D_rl_gspo_v3"],
     ]
     ink_arms = [
         by_id["inkling2s__A_base"],
@@ -1289,153 +1368,17 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
     keep_ma = centered_moving_average(keep_pct, window=3)
     crash_ma = centered_moving_average(crash_pct, window=3)
 
-    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(11.4, 4.7))
+    fig, (ax_l, ax_r) = plt.subplots(
+        1,
+        2,
+        figsize=(12.2, 4.9),
+        gridspec_kw={"width_ratios": [1.0, 1.18]},
+    )
 
-    # --- Panel (a): GPU Systems Triage (30 Unseen Hopper Cases) ---
-    arm_x = np.arange(4)
-    arm_names = ["Base", "+Prompt & KB", "+SFT", "+RL"]
-
+    # --- Panel (a): Live-GPU RL Progress (Inkling-2-Small) ---
     ax_l.grid(True, zorder=0)
 
-    ax_l.axhline(
-        frontier_ref_pct,
-        color="#6B7280",
-        linestyle="--",
-        linewidth=1.1,
-        alpha=0.75,
-        zorder=2,
-    )
-    ax_l.text(
-        3.42,
-        frontier_ref_pct + 0.9,
-        f"Frontier ceiling: Opus 5.5 & Gemini 4 Neon ({frontier_ref_pct:.1f}%, 0 cutoffs)",
-        ha="right",
-        va="bottom",
-        fontsize=7.8,
-        color="#4B5563",
-        style="italic",
-        bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.88),
-        zorder=5,
-    )
-
-    glm_acc = [a["trap_majority_acc"] * 100.0 for a in glm_arms]
-    glm_tr = [int(a["trap_truncated"]) for a in glm_arms]
-    ink_acc = [a["trap_majority_acc"] * 100.0 for a in ink_arms]
-    ink_tr = [int(a["trap_truncated"]) for a in ink_arms]
-
     ax_l.plot(
-        arm_x - 0.025,
-        glm_acc,
-        color=C_GLM,
-        lw=2.1,
-        marker="o",
-        markersize=7.6,
-        markeredgecolor="white",
-        markeredgewidth=0.9,
-        label="GLM-5.3-Flash",
-        zorder=3,
-    )
-    ax_l.plot(
-        arm_x + 0.025,
-        ink_acc,
-        color=C_INK,
-        lw=2.1,
-        marker="D",
-        markersize=6.9,
-        markeredgecolor="white",
-        markeredgewidth=0.9,
-        label="Inkling-2-Small",
-        zorder=4,
-    )
-
-    ax_l.annotate(
-        f"{glm_acc[0]:.1f}%\n({_fmt_cutoffs(glm_tr[0])})",
-        xy=(0 - 0.025, glm_acc[0]),
-        xytext=(4, 10),
-        textcoords="offset points",
-        ha="center",
-        va="bottom",
-        fontsize=8.1,
-        color=C_GLM,
-        fontweight="bold",
-    )
-    ax_l.annotate(
-        f"{ink_acc[0]:.1f}%\n({_fmt_cutoffs(ink_tr[0])})",
-        xy=(0 + 0.025, ink_acc[0]),
-        xytext=(-4, -14),
-        textcoords="offset points",
-        ha="center",
-        va="top",
-        fontsize=8.1,
-        color=C_INK,
-        fontweight="bold",
-    )
-    ax_l.annotate(
-        f"{glm_acc[1]:.1f}%\n({_fmt_cutoffs(glm_tr[1])})",
-        xy=(1 - 0.025, glm_acc[1]),
-        xytext=(12, 16),
-        textcoords="offset points",
-        ha="center",
-        va="bottom",
-        fontsize=8.1,
-        color=C_GLM,
-        fontweight="bold",
-    )
-    ax_l.annotate(
-        f"{ink_acc[1]:.1f}%\n({_fmt_cutoffs(ink_tr[1])})",
-        xy=(1 + 0.025, ink_acc[1]),
-        xytext=(0, -12),
-        textcoords="offset points",
-        ha="center",
-        va="top",
-        fontsize=8.1,
-        color=C_INK,
-        fontweight="bold",
-    )
-    ax_l.annotate(
-        f"Both: {glm_acc[2]:.1f}%\n(0 cutoffs)",
-        xy=(2, glm_acc[2]),
-        xytext=(6, -15),
-        textcoords="offset points",
-        ha="left",
-        va="top",
-        fontsize=8.1,
-        color="#374151",
-        fontweight="bold",
-    )
-    ax_l.annotate(
-        f"Both: {glm_acc[3]:.1f}%\n(0 cutoffs)",
-        xy=(3, glm_acc[3]),
-        xytext=(-6, -14),
-        textcoords="offset points",
-        ha="center",
-        va="top",
-        fontsize=8.2,
-        color=C_INK_TEXT,
-        fontweight="bold",
-        bbox=dict(boxstyle="round,pad=0.24", facecolor="#F4F8F4", edgecolor=C_GREEN, lw=0.85),
-    )
-
-    ax_l.set_title("(a) GPU Systems Triage (30 Unseen Hopper Cases)", pad=10)
-    ax_l.set_ylabel("Triage Accuracy: Keep / Fix Bug / Reject (%)")
-    ax_l.set_xticks(arm_x)
-    ax_l.set_xticklabels(arm_names)
-    ax_l.set_xlim(-0.52, 3.50)
-    ax_l.set_ylim(72.0, 102.0)
-    ax_l.legend(loc="lower right")
-    ax_l.text(
-        0.03,
-        0.04,
-        "Majority baseline: 46.7%",
-        transform=ax_l.transAxes,
-        fontsize=8.2,
-        color="#6B7280",
-    )
-
-    # --- Panel (b): Live-GPU RL Progress (Inkling-2-Small) ---
-    ax_r.grid(True, zorder=0)
-
-    ax_r.plot(
         steps,
         keep_pct,
         color=C_GREEN,
@@ -1445,7 +1388,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         markersize=4.2,
         zorder=2,
     )
-    ax_r.plot(
+    ax_l.plot(
         steps,
         crash_pct,
         color=C_INK,
@@ -1455,7 +1398,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         markersize=4.0,
         zorder=2,
     )
-    ax_r.plot(
+    ax_l.plot(
         steps,
         keep_ma,
         color=C_GREEN,
@@ -1463,7 +1406,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         label="Verified Speedups (Beat Baseline)",
         zorder=4,
     )
-    ax_r.plot(
+    ax_l.plot(
         steps,
         crash_ma,
         color=C_INK,
@@ -1471,7 +1414,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         label="Crashing / Broken Kernels",
         zorder=4,
     )
-    ax_r.scatter(
+    ax_l.scatter(
         [steps[0], steps[-1]],
         [keep_pct[0], keep_pct[-1]],
         color=C_GREEN,
@@ -1480,7 +1423,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         linewidths=0.9,
         zorder=5,
     )
-    ax_r.scatter(
+    ax_l.scatter(
         [steps[0], steps[-1]],
         [crash_pct[0], crash_pct[-1]],
         color=C_INK,
@@ -1491,10 +1434,10 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         zorder=5,
     )
 
-    ax_r.annotate(
+    ax_l.annotate(
         f"{keep_pct[0]:.0f}%",
         xy=(steps[0], keep_pct[0]),
-        xytext=(-1, 16),
+        xytext=(-1, 14),
         textcoords="offset points",
         ha="left",
         va="bottom",
@@ -1502,7 +1445,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         fontweight="bold",
         color=C_GREEN,
     )
-    ax_r.annotate(
+    ax_l.annotate(
         f"{keep_pct[-1]:.0f}%",
         xy=(steps[-1], keep_pct[-1]),
         xytext=(-9, 1),
@@ -1513,7 +1456,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         fontweight="bold",
         color=C_GREEN,
     )
-    ax_r.annotate(
+    ax_l.annotate(
         f"{crash_pct[0]:.0f}%",
         xy=(steps[0], crash_pct[0]),
         xytext=(4, -10),
@@ -1524,7 +1467,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         fontweight="bold",
         color=C_INK,
     )
-    ax_r.annotate(
+    ax_l.annotate(
         f"{crash_pct[-1]:.0f}%",
         xy=(steps[-1], crash_pct[-1]),
         xytext=(-9, -1),
@@ -1537,7 +1480,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
     )
 
     crash_drop = crash_pct[0] / crash_pct[-1]
-    ax_r.text(
+    ax_l.text(
         0.04,
         0.95,
         (
@@ -1545,7 +1488,7 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
             f"Valid speedups: {keep_pct[0]:.0f}% → {keep_pct[-1]:.0f}%\n"
             f"Crash rate: {crash_pct[0]:.0f}% → {crash_pct[-1]:.0f}% ({crash_drop:.0f}× drop)"
         ),
-        transform=ax_r.transAxes,
+        transform=ax_l.transAxes,
         ha="left",
         va="top",
         fontsize=8.3,
@@ -1554,24 +1497,192 @@ def make_fig3_rl_and_traps(by_id: dict[str, dict[str, Any]]) -> None:
         zorder=6,
     )
 
-    ax_r.text(
+    ax_l.text(
         0.97,
         0.04,
         "Bold: 3-step avg · Faint: per-step",
-        transform=ax_r.transAxes,
+        transform=ax_l.transAxes,
         ha="right",
         va="bottom",
         fontsize=7.8,
         color="#6B7280",
     )
 
-    ax_r.set_title("(b) Live-GPU RL Progress (Inkling-2-Small)", pad=10)
-    ax_r.set_xlabel("RL Training Step (32 live GPU trials/step)")
-    ax_r.set_ylabel("Share of Generated Kernels (%)")
-    ax_r.set_xticks([1, 4, 8, 12, 16])
-    ax_r.set_xlim(0.2, 16.9)
-    ax_r.set_ylim(-5.0, 82.0)
-    ax_r.legend(loc="upper right", fontsize=8.3, bbox_to_anchor=(0.99, 0.98))
+    ax_l.set_title("(a) Live-GPU RL Progress (Inkling-2-Small)", pad=10)
+    ax_l.set_xlabel("RL Training Step (32 live GPU trials/step)")
+    ax_l.set_ylabel("Share of Generated Kernels (%)")
+    ax_l.set_xticks([1, 4, 8, 12, 16])
+    ax_l.set_xlim(0.2, 16.9)
+    ax_l.set_ylim(-5.0, 82.0)
+    ax_l.legend(loc="upper right", fontsize=8.2, bbox_to_anchor=(0.99, 0.98))
+
+    # --- Panel (b): Unseen Hopper Triage (30×3) ---
+    arm_x = np.arange(5)
+    arm_names = ["Base", "+Prompt\n& KB", "+SFT", "+RL v1\n(CISPO)", "+GSPO v3\n+Replay"]
+
+    ax_r.grid(True, zorder=0)
+
+    ax_r.axhline(
+        frontier_ref_pct,
+        color="#6B7280",
+        linestyle="--",
+        linewidth=1.15,
+        alpha=0.78,
+        zorder=2,
+    )
+    ax_r.text(
+        2.0,
+        frontier_ref_pct + 1.1,
+        f"Frontier ceiling: Opus 5.5 & Gemini 4 Neon ({frontier_ref_pct:.1f}%, 0 cutoffs)",
+        ha="center",
+        va="bottom",
+        fontsize=8.0,
+        color="#4B5563",
+        style="italic",
+        bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.88),
+        zorder=5,
+    )
+
+    glm_acc = [a["trap_majority_acc"] * 100.0 for a in glm_arms]
+    glm_tr = [int(a["trap_truncated"]) for a in glm_arms]
+    ink_acc = [a["trap_majority_acc"] * 100.0 for a in ink_arms]
+    ink_tr = [int(a["trap_truncated"]) for a in ink_arms]
+
+    ax_r.plot(
+        arm_x - 0.025,
+        glm_acc,
+        color=C_GLM,
+        lw=2.2,
+        marker="o",
+        markersize=7.6,
+        markeredgecolor="white",
+        markeredgewidth=0.9,
+        label="GLM-5.3-Flash",
+        zorder=3,
+    )
+    ax_r.plot(
+        arm_x[:4] + 0.025,
+        ink_acc,
+        color=C_INK,
+        lw=2.1,
+        marker="D",
+        markersize=6.9,
+        markeredgecolor="white",
+        markeredgewidth=0.9,
+        label="Inkling-2-Small",
+        zorder=4,
+    )
+    # Emphasize GLM GSPO v3 + SFT Replay tying frontier at 93.3%
+    ax_r.scatter(
+        [4 - 0.025],
+        [glm_acc[4]],
+        marker="*",
+        s=220,
+        color=C_GLM,
+        edgecolors="#111827",
+        linewidths=0.9,
+        zorder=6,
+    )
+
+    ax_r.annotate(
+        f"{glm_acc[0]:.1f}%\n({_fmt_cutoffs(glm_tr[0])})",
+        xy=(0 - 0.025, glm_acc[0]),
+        xytext=(2, 9),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=8.0,
+        color=C_GLM,
+        fontweight="bold",
+    )
+    ax_r.annotate(
+        f"{ink_acc[0]:.1f}%\n({_fmt_cutoffs(ink_tr[0])})",
+        xy=(0 + 0.025, ink_acc[0]),
+        xytext=(2, -13),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=8.0,
+        color=C_INK,
+        fontweight="bold",
+    )
+    ax_r.annotate(
+        f"{glm_acc[1]:.1f}%\n({_fmt_cutoffs(glm_tr[1])})",
+        xy=(1 - 0.025, glm_acc[1]),
+        xytext=(0, 14),
+        textcoords="offset points",
+        ha="center",
+        va="bottom",
+        fontsize=8.0,
+        color=C_GLM,
+        fontweight="bold",
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.85),
+    )
+    ax_r.annotate(
+        f"{ink_acc[1]:.1f}%\n({_fmt_cutoffs(ink_tr[1])})",
+        xy=(1 + 0.025, ink_acc[1]),
+        xytext=(0, -12),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=8.0,
+        color=C_INK,
+        fontweight="bold",
+    )
+    ax_r.annotate(
+        f"Both: {glm_acc[2]:.1f}%\n(0 cutoffs)",
+        xy=(2, glm_acc[2]),
+        xytext=(12, -18),
+        textcoords="offset points",
+        ha="center",
+        va="top",
+        fontsize=8.0,
+        color="#374151",
+        fontweight="bold",
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.88),
+    )
+    ax_r.annotate(
+        f"Both: {glm_acc[3]:.1f}%\n(0 cutoffs)",
+        xy=(3, glm_acc[3]),
+        xytext=(-14, 7),
+        textcoords="offset points",
+        ha="right",
+        va="bottom",
+        fontsize=8.0,
+        color="#374151",
+        fontweight="bold",
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.88),
+    )
+    ax_r.annotate(
+        f"GLM GSPO v3 + Replay\n{glm_acc[4]:.1f}% (0 cutoffs)\nTies Opus 5.5 & Neon",
+        xy=(4 - 0.025, glm_acc[4]),
+        xytext=(12, -56),
+        textcoords="offset points",
+        ha="right",
+        va="top",
+        fontsize=8.1,
+        color=C_GLM,
+        fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.32", facecolor="#EFF6FF", edgecolor=C_GLM, lw=0.95),
+        arrowprops=dict(arrowstyle="-|>,head_length=0.38,head_width=0.20", color=C_GLM, lw=1.05, shrinkA=4, shrinkB=8),
+        zorder=7,
+    )
+
+    ax_r.set_title("(b) Unseen Hopper Triage (30×3 Cases)", pad=10)
+    ax_r.set_ylabel("Triage Accuracy: Keep / Fix Bug / Reject (%)")
+    ax_r.set_xticks(arm_x)
+    ax_r.set_xticklabels(arm_names, fontsize=8.8)
+    ax_r.set_xlim(-0.55, 4.55)
+    ax_r.set_ylim(72.0, 102.5)
+    ax_r.legend(loc="lower right", fontsize=8.4)
+    ax_r.text(
+        0.03,
+        0.04,
+        "Majority baseline: 46.7% · ReST-EM v3: 90.0% (0 cutoffs)",
+        transform=ax_r.transAxes,
+        fontsize=7.9,
+        color="#6B7280",
+    )
 
     fig.tight_layout(w_pad=2.4)
     save_fig(fig, "fig3_rl_dynamics_and_traps")
@@ -1981,73 +2092,72 @@ def make_fig4_frontier_cost_pareto(primary: dict[tuple[str, str], dict[str, Any]
 
 
 def make_fig5_rl_ablation(by_id: dict[str, dict[str, Any]]) -> None:
-    """2-panel RL v2 algorithm/horizon ablation and inference token efficiency figure."""
+    """2-panel post-training recipe progression (Inkling) and bare-vs-KB prompt-shift ablation (GLM)."""
     fig, (ax_a, ax_b) = plt.subplots(
         1,
         2,
-        figsize=(12.2, 4.9),
-        gridspec_kw={"width_ratios": [1.32, 1.0]},
+        figsize=(12.8, 5.1),
+        gridspec_kw={"width_ratios": [1.18, 1.0]},
     )
 
-    # --- Panel (a): Inkling-2-Small RL Algorithm & Horizon Ablation ---
+    # --- Panel (a): Inkling-2-Small Post-Training Recipe Progression ---
     ablation_specs = [
         ("inkling2s__A_base", "Base"),
-        ("inkling2s__B_lxe", "+Prompt\n& KB"),
         ("inkling2s__C_baked", "+SFT"),
-        ("inkling2s__D_rl_cispo_v1", "+CISPO\nv1 (16st)"),
-        ("inkling2s__D_rl_dapo12", "+DAPO\nv2 (12st)"),
-        ("inkling2s__D_rl_gspo12", "+GSPO\nv2 (12st)"),
-        ("inkling2s__D_rl_gspo12_kb", "+GSPO\n(+KB)"),
-        ("inkling2s__D_rl_gspo24", "+GSPO\n24st no-KL"),
+        ("inkling2s__D_rl_dapo12", "+DAPO\n(12st)"),
+        ("inkling2s__D_rl_cispo_v1", "+CISPO\n(16st)"),
+        ("inkling2s__D_rl_gspo12", "+GSPO-12\n(champ)"),
+        ("inkling2s__D_rl_gspo24", "+GSPO-24\nno-KL"),
     ]
 
-    x = np.arange(len(ablation_specs))
-    w = 0.36
+    x_a = np.arange(len(ablation_specs))
+    w_a = 0.36
     overall_vals = [by_id[aid]["gm_no14"] for aid, _ in ablation_specs]
     fused_vals = [by_id[aid]["l2_gm_no14"] for aid, _ in ablation_specs]
-    labels = [lbl for _, lbl in ablation_specs]
+    labels_a = [lbl for _, lbl in ablation_specs]
 
     opus_l2 = by_id["opus55__A_base"]["l2_gm_no14"]
     neon_l2 = by_id["neon4__A_base"]["l2_gm_no14"]
 
     ax_a.grid(axis="y", zorder=0)
     ax_a.axhline(1.0, color="#9CA3AF", linestyle="--", linewidth=0.9, zorder=1)
-    ax_a.axhline(opus_l2, color=C_OPUS, linestyle="--", linewidth=1.25, alpha=0.80, zorder=2)
+    ax_a.axhline(opus_l2, color=C_OPUS, linestyle="--", linewidth=1.25, alpha=0.82, zorder=2)
     ax_a.axhline(neon_l2, color=C_NEON, linestyle=":", linewidth=1.35, alpha=0.85, zorder=2)
 
     ax_a.text(
-        0.02,
+        -0.48,
         opus_l2 + 0.06,
         f"Cold Opus 5.5 fused ({opus_l2:.2f}×)",
         ha="left",
         va="bottom",
-        fontsize=7.9,
+        fontsize=8.0,
         fontweight="bold",
         color=C_OPUS,
-        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.86),
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.88),
         zorder=5,
     )
     ax_a.text(
-        0.02,
+        -0.48,
         neon_l2 - 0.06,
         f"Cold Neon fused ({neon_l2:.2f}×)",
         ha="left",
         va="top",
-        fontsize=7.9,
+        fontsize=8.0,
         fontweight="bold",
         color=C_NEON,
-        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.86),
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.6, alpha=0.88),
         zorder=5,
     )
 
-    # Color highlight on champion GSPO v2-12 (idx=5) and muted red-gray on overfit 24st (idx=7)
+    champ_idx = 4
+    overfit_idx = 5
     overall_colors = []
     fused_colors = []
     for idx in range(len(ablation_specs)):
-        if idx == 5:  # Champion GSPO-12
-            overall_colors.append("#0072B2")
+        if idx == champ_idx:
+            overall_colors.append(C_GLM)
             fused_colors.append(C_INK)
-        elif idx == 7:  # Overfit 24st no-KL
+        elif idx == overfit_idx:
             overall_colors.append("#B8C0CC")
             fused_colors.append("#E09F87")
         else:
@@ -2055,163 +2165,221 @@ def make_fig5_rl_ablation(by_id: dict[str, dict[str, Any]]) -> None:
             fused_colors.append("#F09D6C")
 
     bars_ov = ax_a.bar(
-        x - w / 2,
+        x_a - w_a / 2,
         overall_vals,
-        width=w,
+        width=w_a,
         color=overall_colors,
         edgecolor="white",
         linewidth=0.6,
         zorder=3,
     )
     bars_fu = ax_a.bar(
-        x + w / 2,
+        x_a + w_a / 2,
         fused_vals,
-        width=w,
+        width=w_a,
         color=fused_colors,
         edgecolor="white",
         linewidth=0.6,
         zorder=3,
     )
-    # Emphasize champion bars with subtle dark border
-    bars_ov[5].set_edgecolor("#111827")
-    bars_ov[5].set_linewidth(1.0)
-    bars_fu[5].set_edgecolor("#111827")
-    bars_fu[5].set_linewidth(1.0)
+    bars_ov[champ_idx].set_edgecolor("#111827")
+    bars_ov[champ_idx].set_linewidth(1.05)
+    bars_fu[champ_idx].set_edgecolor("#111827")
+    bars_fu[champ_idx].set_linewidth(1.05)
 
     for idx, (r_ov, r_fu, ov, fu) in enumerate(zip(bars_ov, bars_fu, overall_vals, fused_vals)):
-        is_champ = idx == 5
+        is_champ = idx == champ_idx
         ax_a.text(
             r_ov.get_x() + r_ov.get_width() / 2.0 - (0.04 if is_champ else 0.0),
             ov + 0.06,
-            f"{ov:.2f}",
+            f"{ov:.2f}×",
             ha="center",
             va="bottom",
-            fontsize=7.3 if not is_champ else 7.8,
+            fontsize=7.8 if not is_champ else 8.2,
             fontweight="bold" if is_champ else "normal",
             color="#005282" if is_champ else "#4B5563",
             zorder=5,
         )
         ax_a.text(
-            r_fu.get_x() + r_fu.get_width() / 2.0,
+            r_fu.get_x() + r_fu.get_width() / 2.0 + (0.02 if is_champ else 0.0),
             fu + 0.06,
-            f"{fu:.2f}",
+            f"{fu:.2f}×",
             ha="center",
             va="bottom",
-            fontsize=7.5 if not is_champ else 8.3,
+            fontsize=8.0 if not is_champ else 8.6,
             fontweight="bold",
             color=C_INK if is_champ else "#9A3412",
             zorder=5,
         )
 
-    ax_a.set_title("(a) RL Algorithm & Horizon Ablation (Inkling-2-Small)", pad=10)
-    ax_a.set_ylabel("Geomean Speedup (×)")
-    ax_a.set_xticks(x)
-    ax_a.set_xticklabels(labels, fontsize=8.0)
-    ax_a.set_ylim(0.0, 3.78)
-    ax_a.set_xlim(-0.6, len(ablation_specs) - 0.4)
-
-    leg_a = [
-        Patch(facecolor="#8AB8D7", edgecolor="white", label="Overall (19 kernels)"),
-        Patch(facecolor="#F09D6C", edgecolor="white", label="Fused (9 multi-op)"),
-        Patch(facecolor=C_INK, edgecolor="#111827", label="Champion (+GSPO v2-12)"),
-    ]
-    ax_a.legend(handles=leg_a, loc="upper center", ncol=3, fontsize=7.6, columnspacing=0.9, handlelength=1.1, frameon=True)
-
-    # --- Panel (b): Inference Token Efficiency (Total & Reasoning Tokens) ---
-    eff_specs = [
-        ("inkling2s__A_base", "Inkling Base", C_SLATE, C_SLATE_LIGHT),
-        ("inkling2s__B_lxe", "Inkling +Prompt & KB", C_SLATE, C_SLATE_LIGHT),
-        ("inkling2s__C_baked", "Inkling +SFT", C_SLATE, C_SLATE_LIGHT),
-        ("inkling2s__D_rl_cispo_v1", "Inkling +CISPO v1", C_SLATE, C_SLATE_LIGHT),
-        ("inkling2s__D_rl_gspo12", "Inkling +GSPO v2-12", C_INK, C_INK_LIGHT),
-        ("opus55__A_base", "Opus 5.5 Base", C_OPUS, C_OPUS_LIGHT),
-        ("neon4__A_base", "Gemini 4 Neon Base", C_NEON, C_NEON_LIGHT),
-    ]
-    # Top-to-bottom ordering
-    y_pos = np.arange(len(eff_specs))[::-1]
-    totals_k = [by_id[aid]["total_tokens"] / 1000.0 for aid, _, _, _ in eff_specs]
-    reason_k = [by_id[aid]["reasoning_tokens"] / 1000.0 for aid, _, _, _ in eff_specs]
-    other_k = [t - r for t, r in zip(totals_k, reason_k)]
-    eff_labels = [lbl for _, lbl, _, _ in eff_specs]
-    dark_cols = [dc for _, _, dc, _ in eff_specs]
-    light_cols = [lc for _, _, _, lc in eff_specs]
-
-    opus_tok_k = by_id["opus55__A_base"]["total_tokens"] / 1000.0
-    ax_b.grid(axis="x", zorder=0)
-    ax_b.axvline(opus_tok_k, color=C_OPUS, linestyle="--", linewidth=1.15, alpha=0.65, zorder=2)
-
-    bar_h = 0.56
-    bars_r = ax_b.barh(
-        y_pos,
-        reason_k,
-        height=bar_h,
-        color=dark_cols,
-        edgecolor="white",
-        linewidth=0.6,
-        zorder=3,
-    )
-    bars_o = ax_b.barh(
-        y_pos,
-        other_k,
-        left=reason_k,
-        height=bar_h,
-        color=light_cols,
-        edgecolor="white",
-        linewidth=0.6,
-        zorder=3,
-    )
-    # Emphasize champion row (idx=4)
-    bars_r[4].set_edgecolor("#111827")
-    bars_r[4].set_linewidth(0.95)
-    bars_o[4].set_edgecolor("#111827")
-    bars_o[4].set_linewidth(0.95)
-
-    for idx, (yp, tot, rtk) in enumerate(zip(y_pos, totals_k, reason_k)):
-        is_champ = idx == 4
-        txt_col = C_INK if is_champ else "#1F2937"
-        ax_b.text(
-            tot + 10.0,
-            yp,
-            f"{tot:.0f}k ({rtk:.0f}k think)",
-            ha="left",
-            va="center",
-            fontsize=7.9 if not is_champ else 8.3,
-            fontweight="bold" if is_champ else "normal",
-            color=txt_col,
-            zorder=5,
-        )
-
-    ax_b.annotate(
-        "16% fewer tokens than\ncold Opus 5.5 (219k)",
-        xy=(418, y_pos[4]),
-        xytext=(462, y_pos[4] + 0.0),
-        ha="left",
-        va="center",
-        fontsize=7.8,
-        fontweight="bold",
-        color=C_INK,
-        bbox=dict(boxstyle="round,pad=0.30", facecolor="#FFF7ED", edgecolor=C_INK, lw=0.8),
-        arrowprops=dict(arrowstyle="-|>,head_length=0.34,head_width=0.17", color=C_INK, lw=1.0, shrinkA=2, shrinkB=2),
+    ax_a.annotate(
+        "No-KL overfit\n(think 45k→28k)",
+        xy=(overfit_idx + w_a / 2, fused_vals[overfit_idx] + 0.24),
+        xytext=(overfit_idx, 2.24),
+        ha="center",
+        va="bottom",
+        fontsize=7.6,
+        color="#6B7280",
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="#F9FAFB", edgecolor="#D1D5DB", lw=0.75),
+        arrowprops=dict(arrowstyle="-|>,head_length=0.32,head_width=0.16", color="#9CA3AF", lw=0.9),
         zorder=6,
     )
 
-    ax_b.set_title("(b) Inference Token Efficiency (20-Task Run)", pad=10)
-    ax_b.set_xlabel("Tokens per 20-Task Run (k)")
-    ax_b.set_yticks(y_pos)
-    ax_b.set_yticklabels(eff_labels, fontsize=8.4)
-    # Bold the champion y-tick label
-    for tick_lbl in ax_b.get_yticklabels():
-        if "GSPO" in tick_lbl.get_text():
-            tick_lbl.set_fontweight("bold")
-            tick_lbl.set_color(C_INK)
-    ax_b.set_xlim(0, 775)
-    ax_b.set_ylim(-0.6, len(eff_specs) - 0.35)
+    ax_a.set_title("(a) Inkling-2-Small Recipe Progression (19 GPU ops)", pad=10)
+    ax_a.set_ylabel("Geomean Speedup (×)")
+    ax_a.set_xticks(x_a)
+    ax_a.set_xticklabels(labels_a, fontsize=8.4)
+    ax_a.set_ylim(0.0, 3.75)
+    ax_a.set_xlim(-0.6, len(ablation_specs) - 0.4)
 
-    leg_b = [
-        Patch(facecolor=C_SLATE, edgecolor="white", label="Reasoning tokens"),
-        Patch(facecolor=C_SLATE_LIGHT, edgecolor="white", label="Prompt + code tokens"),
+    leg_a = [
+        Patch(facecolor="#8AB8D7", edgecolor="white", label="Overall (19 GPU ops)"),
+        Patch(facecolor="#F09D6C", edgecolor="white", label="Fused (9 multi-op)"),
+        Patch(facecolor=C_INK, edgecolor="#111827", label="Champion (+GSPO-12)"),
     ]
-    ax_b.legend(handles=leg_b, loc="upper right", fontsize=8.0, frameon=True)
+    ax_a.legend(handles=leg_a, loc="upper center", ncol=3, fontsize=7.8, columnspacing=0.9, handlelength=1.1, frameon=True)
+
+    # --- Panel (b): GLM-5.3-Flash Bare vs +Prompt & KB Shift Comparison ---
+    glm_shift_specs = [
+        (
+            "CISPO v1\n(bare RL)",
+            "glm53__D_rl_cispo_v1",
+            "glm53__D_rl_cispo_v1_kb",
+            "-0.10× shift\n(2.71× bare L2)",
+            "#B91C1C",
+            "#FEF2F2",
+        ),
+        (
+            "GSPO-6\n(short RL)",
+            "glm53__D_rl_gspo6",
+            "glm53__D_rl_gspo6_kb",
+            "+0.24× lift\n(2.00× bare L1)",
+            "#005282",
+            "#EFF6FF",
+        ),
+        (
+            "ReST-EM v3\n(mixed SFT)",
+            "glm53__D_restem_v3",
+            "glm53__D_restem_v3_kb",
+            "0.00× shift!\n2.23× L2 · $0.069",
+            "#047857",
+            "#ECFDF5",
+        ),
+        (
+            "GSPO v3\n+Replay",
+            "glm53__D_rl_gspo_v3",
+            "glm53__D_rl_gspo_v3_kb",
+            "+0.02× · 93.3% triage\nthink 150k→15k",
+            "#6D28D9",
+            "#F5F3FF",
+        ),
+    ]
+
+    x_b = np.arange(len(glm_shift_specs))
+    w_b = 0.35
+    bare_vals = [by_id[b_id]["gm_no14"] for _, b_id, _, _, _, _ in glm_shift_specs]
+    kb_vals = [by_id[k_id]["gm_no14"] for _, _, k_id, _, _, _ in glm_shift_specs]
+    labels_b = [lbl for lbl, _, _, _, _, _ in glm_shift_specs]
+
+    glm_sft_gm = by_id["glm53__C_baked"]["gm_no14"]
+    glm_base_gm = by_id["glm53__A_base"]["gm_no14"]
+
+    ax_b.grid(axis="y", zorder=0)
+    ax_b.axhline(1.0, color="#9CA3AF", linestyle="--", linewidth=0.9, zorder=1)
+    ax_b.axhline(glm_base_gm, color="#9CA3AF", linestyle=":", linewidth=1.1, alpha=0.85, zorder=2)
+    ax_b.axhline(glm_sft_gm, color=C_SLATE, linestyle="--", linewidth=1.15, alpha=0.72, zorder=2)
+
+    ax_b.text(
+        len(glm_shift_specs) - 0.10,
+        glm_base_gm,
+        f"Base\n{glm_base_gm:.2f}×",
+        ha="left",
+        va="center",
+        fontsize=7.3,
+        color="#6B7280",
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.4, alpha=0.90),
+        zorder=5,
+    )
+    ax_b.text(
+        len(glm_shift_specs) - 0.10,
+        glm_sft_gm,
+        f"+SFT\n{glm_sft_gm:.2f}×",
+        ha="left",
+        va="center",
+        fontsize=7.3,
+        fontweight="bold",
+        color=C_SLATE,
+        bbox=dict(facecolor="white", edgecolor="none", pad=0.4, alpha=0.90),
+        zorder=5,
+    )
+
+    bars_bare = ax_b.bar(
+        x_b - w_b / 2,
+        bare_vals,
+        width=w_b,
+        color=C_GLM,
+        edgecolor="white",
+        linewidth=0.6,
+        label="Bare prompt",
+        zorder=3,
+    )
+    bars_kb = ax_b.bar(
+        x_b + w_b / 2,
+        kb_vals,
+        width=w_b,
+        color=C_OPUS,
+        edgecolor="white",
+        linewidth=0.6,
+        label="+Prompt & KB",
+        zorder=3,
+    )
+
+    badge_ys = [2.12, 2.38, 2.06, 2.26]
+    for idx, (r_b, r_k, bv, kv) in enumerate(zip(bars_bare, bars_kb, bare_vals, kb_vals)):
+        _, _, _, badge_txt, badge_col, badge_bg = glm_shift_specs[idx]
+        ax_b.text(
+            r_b.get_x() + r_b.get_width() / 2.0,
+            bv + 0.04,
+            f"{bv:.2f}×",
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+            color=C_GLM,
+            zorder=5,
+        )
+        ax_b.text(
+            r_k.get_x() + r_k.get_width() / 2.0,
+            kv + 0.04,
+            f"{kv:.2f}×",
+            ha="center",
+            va="bottom",
+            fontsize=8.0,
+            fontweight="bold",
+            color=C_OPUS,
+            zorder=5,
+        )
+        ax_b.annotate(
+            badge_txt,
+            xy=(idx, max(bv, kv) + 0.17),
+            xytext=(idx, badge_ys[idx]),
+            ha="center",
+            va="bottom",
+            fontsize=7.2,
+            fontweight="bold",
+            color=badge_col,
+            bbox=dict(boxstyle="round,pad=0.25", facecolor=badge_bg, edgecolor=badge_col, lw=0.75, alpha=0.96),
+            arrowprops=dict(arrowstyle="-", color=badge_col, lw=0.75, alpha=0.65, shrinkA=2, shrinkB=2),
+            zorder=6,
+        )
+
+    ax_b.set_title("(b) GLM-5.3-Flash Bare vs +Prompt & KB Shift (19 GPU ops)", pad=10)
+    ax_b.set_ylabel("Overall Geomean Speedup (×)")
+    ax_b.set_xticks(x_b)
+    ax_b.set_xticklabels(labels_b, fontsize=8.4)
+    ax_b.set_ylim(0.0, 2.95)
+    ax_b.set_xlim(-0.58, len(glm_shift_specs) + 0.05)
+    ax_b.legend(loc="upper left", ncol=2, fontsize=8.0, frameon=True)
 
     fig.text(
         0.5,
@@ -2228,11 +2396,11 @@ def make_fig5_rl_ablation(by_id: dict[str, dict[str, Any]]) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate infer-climb v2 scoreboard and plots.")
+    parser = argparse.ArgumentParser(description="Generate infer-climb v3 scoreboard and plots.")
     parser.add_argument(
         "--rebuild-scoreboard",
         action="store_true",
-        help="Recompute results/scoreboard_v2_complete.json from raw run logs first.",
+        help="Recompute results/scoreboard_v3_complete.json from raw run logs first.",
     )
     args = parser.parse_args()
 
