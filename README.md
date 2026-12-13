@@ -97,10 +97,10 @@ python scripts/make_plots.py --rebuild-scoreboard
 
 ## Released artifacts
 
-- **Dataset & pinned splits:** `<hf-user>/infer-climb-sft-v1`
-- **Flagship Overall Open-Weight Champion (`Inkling-2-Small`, `r=32`, 1-ep mixed SFT + 10-step Tinker GSPO v4):** `<hf-user>/infer-climb-inkling2s-v4-ceiling` (`2.22×` 19-op / `2.62×` all-20 / `3.38×` fused L2 / `93.3%` triage, `3/60` invalid, `$0.13`)
-- **$0 Fireworks-Tier Champion (`Inkling-2-Small`, `r=32`, SFT + 12-step GSPO v2):** `<hf-user>/infer-climb-inkling2s-gspo-v2` (`2.06×` overall / `2.97×` fused, `$0.13`)
-- **Compact Champions (`GLM-5.3-Flash`, `r=32`):** `<hf-user>/infer-climb-glm53-rl-v1` (`1.81×` / `2.71×` L2, `$0.09`), `<hf-user>/infer-climb-glm53-gspo6-v2` (`2.00×` L1, `1.82×` with `+KB`), `<hf-user>/infer-climb-glm53-restem-v3` (`1.75×` zero-shift, `$0.069`), plus triage ablation `infer-climb-glm53-gspo-v3` (`93.3%` triage, `$0.05`).
+- **Dataset, RL task pool & pinned eval splits:** [`Sudhendra/infer-climb-sft-v1`](https://huggingface.co/datasets/Sudhendra/infer-climb-sft-v1) (`2,077` train / `135` val SFT rows, `153` disjoint RL tasks, `20`-op pilot, `23`-op reserved holdout, `30`-case unseen Hopper triage suite, and `54` blocked ISO-Bench commits)
+- **Flagship Open-Weight Champion (`Inkling-2-Small`, `r=32`, 1-ep mixed SFT + 10-step Tinker GSPO v4):** [`Sudhendra/infer-climb-inkling2s-v4-ceiling`](https://huggingface.co/Sudhendra/infer-climb-inkling2s-v4-ceiling) (`2.22×` 19-op / `2.62×` all-20 / `3.38×` fused L2 / `93.3%` triage, `3/60` invalid, `$0.13`)
+- **Live-GPU RL Environment & Anti-Hacked Verifier:** Included in this repository (`src/infer_climb/verifier/`, `src/infer_climb/benchmarks/kernel_bench.py`, `src/infer_climb/executors/modal_runner.py`, `src/infer_climb/train/fireworks_rl.py`)
+- **Fireworks-hosted adapters (pending Fireworks AI weight-export approval):** `infer-climb-inkling2s-gspo-v2` (`2.06×` / `2.97×` L2), `infer-climb-glm53-rl-v1` (`1.81×` / `2.71×` L2), `infer-climb-glm53-gspo6-v2` (`2.00×` L1, `1.82×` with `+KB`), `infer-climb-glm53-restem-v3` (`1.75×` zero-shift, `$0.069`), and `infer-climb-glm53-gspo-v3` (`93.3%` triage, `$0.05`)
 
 ## Limitations
 
