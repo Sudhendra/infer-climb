@@ -1,5 +1,10 @@
 # infer-climb
 
+[![HF Flagship Model](https://img.shields.io/badge/%F0%9F%A4%97%20Model-inkling2s--v4--ceiling-FFD21E?style=flat)](https://huggingface.co/Sudhendra/infer-climb-inkling2s-v4-ceiling)
+[![HF All Models](https://img.shields.io/badge/%F0%9F%A4%97%20All%20Models-6%20LoRAs-FFD21E?style=flat)](https://huggingface.co/Sudhendra/models)
+[![HF Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-infer--climb--sft--v1-FFD21E?style=flat)](https://huggingface.co/datasets/Sudhendra/infer-climb-sft-v1)
+[![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+
 `infer-climb` is an anti-hacked GPU kernel verifier, leak-free SFT data pipeline, and live-GPU RL trainer for CUDA/Triton kernel and LLM serving optimization. Across 4 models and 34 verified runs on held-out NVIDIA L4 kernels and unseen Hopper systems cases, our final `v4` two-stage SFT + GSPO RL adapter on a 17B-active open MoE (`Inkling-2-Small`, `infer-climb-inkling2s-v4-ceiling`) reaches **`2.22×`** overall (`2.62×` all 20), **`3.38×`** on fused multi-op kernels, **`93.3% ± 0.0%`** Hopper triage (`100%` agreement, `0` cutoffs), and only **`3/60`** invalid turns at **`$0.13`/run** under our strict `v4` anti-hack verifier and exact `16k` token parity — **beating cold `Claude Opus 5.5` (`2.84×`, `23×` cost) and cold `Gemini 4 Neon` (`2.70×`, `58×` cost) on fused kernels while using fewer tokens than cold `Opus 5.5` (`180k` vs `219k`)**.
 
 ![RL-trained open models crush cold frontier on fused GPU kernels at 22-82x lower cost](assets/plots/hero_x_card.png)
