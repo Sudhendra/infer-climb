@@ -59,7 +59,8 @@
         "mean_tokens_per_round": 3.91,
         "mean_llm_wall_s": 1.33,
         "total_llm_s": 79.8
-      }
+      },
+      "eval_parity": "strict_3_gpu_evals"
     },
     {
       "id": "naive_flash__A_base_16k",
@@ -112,7 +113,8 @@
         "kb-l2-059-59_Matmul_Swish_Scaling": 1.0,
         "kb-l2-063-63_Gemm_ReLU_Divide": 1.024073682686469
       },
-      "extra": {}
+      "extra": {},
+      "eval_parity": "strict_3_gpu_evals"
     },
     {
       "id": "naive_flash__B_cached130k_16k",
@@ -165,7 +167,8 @@
         "kb-l2-059-59_Matmul_Swish_Scaling": 1.0,
         "kb-l2-063-63_Gemm_ReLU_Divide": 1.0
       },
-      "extra": {}
+      "extra": {},
+      "eval_parity": "strict_3_gpu_evals"
     },
     {
       "id": "naive_hybrid__H_flash_ultrafast_16k",
@@ -231,7 +234,8 @@
         "sum_flash_s": 4440.2,
         "sum_uf_s": 95.6,
         "sum_gpu_s": 3178.4
-      }
+      },
+      "eval_parity": "strict_3_gpu_evals"
     },
     {
       "id": "naive_flash__A_base_32k",
@@ -284,7 +288,148 @@
         "kb-l2-059-59_Matmul_Swish_Scaling": 1.0,
         "kb-l2-063-63_Gemm_ReLU_Divide": 1.0231677573324918
       },
-      "extra": {}
+      "extra": {},
+      "eval_parity": "strict_3_gpu_evals"
+    },
+    {
+      "id": "naive_hybrid_v2__H2_strict_8k",
+      "label": "Hybrid v2 (SSE-cap 8k Flash + UF + Ada guide, strict 3 evals)",
+      "short": "Hybrid v2\n(SSE-8k, strict)",
+      "file": "naive_H2_strict_v4.jsonl",
+      "eval_parity": "strict_3_gpu_evals",
+      "max_tokens": 16384,
+      "wall_min": 27.71,
+      "free_tier": false,
+      "gm_no14": 1.6642,
+      "gm_all": 1.9915,
+      "l1_gm": 1.6741,
+      "l2_gm_no14": 1.6532,
+      "wins": 14,
+      "ge_1p5": 10,
+      "ge_2p0": 8,
+      "ge_3p0": 2,
+      "kept": 19,
+      "invalid_turns": 8,
+      "error_turns": 19,
+      "reject_turns": 14,
+      "truncated": 41,
+      "truncated_pct": 68.3,
+      "prompt_tokens": 436806,
+      "cached_tokens": 5696,
+      "cache_hit_pct": 5.8,
+      "completion_tokens": 457078,
+      "reasoning_tokens": 350012,
+      "reasoning_pct": 76.6,
+      "est_cost_usd": 0.1521,
+      "per_task": {
+        "kb-l1-003-3_Batched_matrix_multiplication": 2.7760209592291476,
+        "kb-l1-010-10_3D_tensor_matrix_multiplication": 1.5497704653471,
+        "kb-l1-023-23_Softmax": 1.2641692757580292,
+        "kb-l1-025-25_Swish": 2.51143375481073,
+        "kb-l1-026-26_GELU_": 1.0,
+        "kb-l1-036-36_RMSNorm_": 1.0,
+        "kb-l1-040-40_LayerNorm": 1.4720017649958477,
+        "kb-l1-047-47_Sum_reduction_over_a_dimension": 1.0,
+        "kb-l1-089-89_cumsum": 1.1363158014117356,
+        "kb-l1-100-100_HingeLoss": 7.569029802799548,
+        "kb-l2-012-12_Gemm_Multiply_LeakyReLU": 1.7518214017072995,
+        "kb-l2-014-14_Gemm_Divide_Sum_Scaling": 60.372338915334325,
+        "kb-l2-022-22_Matmul_Scale_ResidualAdd_Clamp_LogSumExp_Mish": 1.0,
+        "kb-l2-028-28_BMM_InstanceNorm_Sum_ResidualAdd_Multiply": 1.0660549064402023,
+        "kb-l2-037-37_Matmul_Swish_Sum_GroupNorm": 1.0,
+        "kb-l2-040-40_Matmul_Scaling_ResidualAdd": 2.4270285436699996,
+        "kb-l2-045-45_Gemm_Sigmoid_LogSumExp": 2.778413477924256,
+        "kb-l2-053-53_Gemm_Scaling_Hardtanh_GELU": 2.789970206011027,
+        "kb-l2-059-59_Matmul_Swish_Scaling": 1.0,
+        "kb-l2-063-63_Gemm_ReLU_Divide": 2.625782346001849
+      },
+      "extra": {
+        "flash_calls": 47,
+        "flash_capped_early": 41,
+        "uf_calls": 63,
+        "official_gpu_evals": 60,
+        "screen_gpu_evals": 0,
+        "cpu_repairs": 9,
+        "gpu_repairs": 0,
+        "flash_prompt_tokens": 98357,
+        "flash_cached_tokens": 5696,
+        "flash_completion_tokens": 357044,
+        "uf_prompt_tokens": 338449,
+        "uf_completion_tokens": 100034,
+        "sum_flash_s": 4221.7,
+        "sum_uf_s": 136.2,
+        "sum_gpu_s": 2997.2
+      }
+    },
+    {
+      "id": "naive_hybrid_v3__H3_swarm_7k",
+      "label": "Hybrid v3 Swarm (SSE-cap 7k Flash + UF N=3/2 verify-repair)",
+      "short": "Hybrid v3\n(UF Swarm*)",
+      "file": "naive_H3_swarm_v4.jsonl",
+      "eval_parity": "test_time_compute_swarm",
+      "max_tokens": 16384,
+      "wall_min": 61.57,
+      "free_tier": false,
+      "gm_no14": 1.9618,
+      "gm_all": 2.3295,
+      "l1_gm": 1.9634,
+      "l2_gm_no14": 1.96,
+      "wins": 18,
+      "ge_1p5": 14,
+      "ge_2p0": 13,
+      "ge_3p0": 2,
+      "kept": 28,
+      "invalid_turns": 8,
+      "error_turns": 1,
+      "reject_turns": 20,
+      "truncated": 39,
+      "truncated_pct": 65.0,
+      "prompt_tokens": 1331328,
+      "cached_tokens": 256,
+      "cache_hit_pct": 0.3,
+      "completion_tokens": 698417,
+      "reasoning_tokens": 255055,
+      "reasoning_pct": 36.5,
+      "est_cost_usd": 0.1109,
+      "per_task": {
+        "kb-l1-003-3_Batched_matrix_multiplication": 2.0926272711537797,
+        "kb-l1-010-10_3D_tensor_matrix_multiplication": 2.412538236381205,
+        "kb-l1-023-23_Softmax": 1.266012436972474,
+        "kb-l1-025-25_Swish": 2.524920320593642,
+        "kb-l1-026-26_GELU_": 1.026425392231242,
+        "kb-l1-036-36_RMSNorm_": 2.507613055891672,
+        "kb-l1-040-40_LayerNorm": 2.3104065785189967,
+        "kb-l1-047-47_Sum_reduction_over_a_dimension": 1.0,
+        "kb-l1-089-89_cumsum": 1.1492029710443485,
+        "kb-l1-100-100_HingeLoss": 7.7197115770500355,
+        "kb-l2-012-12_Gemm_Multiply_LeakyReLU": 2.91378985386516,
+        "kb-l2-014-14_Gemm_Divide_Sum_Scaling": 60.93371154946619,
+        "kb-l2-022-22_Matmul_Scale_ResidualAdd_Clamp_LogSumExp_Mish": 2.091608371166656,
+        "kb-l2-028-28_BMM_InstanceNorm_Sum_ResidualAdd_Multiply": 1.0476535445636777,
+        "kb-l2-037-37_Matmul_Swish_Sum_GroupNorm": 1.0,
+        "kb-l2-040-40_Matmul_Scaling_ResidualAdd": 2.940274994121459,
+        "kb-l2-045-45_Gemm_Sigmoid_LogSumExp": 2.258810981218897,
+        "kb-l2-053-53_Gemm_Scaling_Hardtanh_GELU": 2.46825641762444,
+        "kb-l2-059-59_Matmul_Swish_Scaling": 1.5567721321015047,
+        "kb-l2-063-63_Gemm_ReLU_Divide": 2.61926956338897
+      },
+      "extra": {
+        "flash_calls": 40,
+        "flash_capped_early": 39,
+        "uf_calls": 272,
+        "official_gpu_evals": 52,
+        "screen_gpu_evals": 244,
+        "cpu_repairs": 20,
+        "gpu_repairs": 107,
+        "flash_prompt_tokens": 85777,
+        "flash_cached_tokens": 256,
+        "flash_completion_tokens": 255782,
+        "uf_prompt_tokens": 1245551,
+        "uf_completion_tokens": 442635,
+        "sum_flash_s": 3128.6,
+        "sum_uf_s": 719.3,
+        "sum_gpu_s": 13195.5
+      }
     }
   ],
   "triage_arms": {

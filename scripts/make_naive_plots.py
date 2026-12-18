@@ -35,8 +35,10 @@ OUT_DIR = REPO_ROOT / "assets" / "plots" / "naive_n05_flash"
 C_NAIVE_UF = "#56B4E9"     # Sky blue (Ultrafast)
 C_NAIVE_16K = "#9CA3AF"    # Cool gray (Flash 16k bare)
 C_NAIVE_CACHE = "#6B7280"  # Darker gray (Flash 16k +130K)
-C_NAIVE_HYB = "#D55E00"    # Vermilion highlight (Hybrid Rescue)
+C_NAIVE_HYB = "#D55E00"    # Vermilion highlight (Hybrid v1 Rescue)
 C_NAIVE_32K = "#0072B2"    # Deep blue (Flash 32k ablation)
+C_NAIVE_H2 = "#0F766E"     # Deep teal (Hybrid v2 strict 3-eval parity)
+C_NAIVE_H3 = "#7C3AED"     # Violet (Hybrid v3 Ultrafast verify-repair swarm)
 C_INK = "#E69F00"          # Amber (Inkling-2-Small)
 C_GLM = "#3B82F6"          # Blue (GLM-5.3-Flash)
 C_OPUS = "#009E73"         # Bluish green (Claude Opus 5.5)
@@ -93,18 +95,20 @@ def save_fig(fig: plt.Figure, stem: str) -> None:
 
 
 def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
-    """Two-panel hero card: verified GPU speedups across 5 Naive arms + turn-outcome cutoff anatomy."""
+    """Two-panel hero card: verified GPU speedups across 7 Naive arms + turn-outcome anatomy."""
     arms = {a["id"]: a for a in naive_sb["kernel_arms"]}
     order = [
-        ("naive_flash__A_base_16k", "Flash Bare\n(16k parity)", C_NAIVE_16K),
-        ("naive_flash__B_cached130k_16k", "Flash +130K\n(16k, 97% cache)", C_NAIVE_CACHE),
-        ("naive_ultrafast__A_base_16k", "Ultrafast\n(1,448 tok/s)", C_NAIVE_UF),
-        ("naive_flash__A_base_32k", "Flash Bare\n(32k ablation)", C_NAIVE_32K),
-        ("naive_hybrid__H_flash_ultrafast_16k", "Hybrid Rescue\n(Flash+UF, 16k)", C_NAIVE_HYB),
+        ("naive_flash__A_base_16k", "Flash Bare\n(16k)", C_NAIVE_16K),
+        ("naive_flash__B_cached130k_16k", "Flash+130K\n(16k)", C_NAIVE_CACHE),
+        ("naive_ultrafast__A_base_16k", "Ultrafast\n(1.45k tok/s)", C_NAIVE_UF),
+        ("naive_flash__A_base_32k", "Flash Bare\n(32k)", C_NAIVE_32K),
+        ("naive_hybrid__H_flash_ultrafast_16k", "Hybrid v1\n(16k rescue)", C_NAIVE_HYB),
+        ("naive_hybrid_v2__H2_strict_8k", "Hybrid v2\n(SSE-8k)", C_NAIVE_H2),
+        ("naive_hybrid_v3__H3_swarm_7k", "Hybrid v3*\n(UF Swarm)", C_NAIVE_H3),
     ]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.6, 6.4), gridspec_kw={"width_ratios": [1.22, 1.0]})
-    fig.subplots_adjust(wspace=0.30, top=0.81, bottom=0.25)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.8, 6.8), gridspec_kw={"width_ratios": [1.34, 1.0]})
+    fig.subplots_adjust(wspace=0.28, top=0.81, bottom=0.25)
 
     fig.suptitle(
         "Naive-N0.5-Flash & NaiveRT Ultrafast on Live NVIDIA L4 GPUs (infer-climb v4, 20 Ops x 3 Turns)",
@@ -116,11 +120,12 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     fig.text(
         0.5,
         0.895,
-        "Strict 6-gate anti-hack verifier | 16k parity exposes a 72% overthinking cutoff cliff; "
-        "Hybrid Ultrafast rescue matches 32k at 2.9x lower cost & 1.7x faster wall time",
+        "Strict 6-gate anti-hack verifier | SSE-8k thinking cap + Ultrafast reaches 1.66x at strict 3-eval parity ($0.15); "
+        "Ultrafast verify-repair swarm* reaches 1.96x ($0.11)",
         ha="center",
         fontsize=9.6,
         color=C_MUTED,
+        parse_math=False,
     )
 
     # --- Panel A: 19-op & L2 geomean bars ---
@@ -146,29 +151,31 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     # Reference lines from infer-climb v4
     ink_base = v4_arms["inkling2s__A_base"]["gm_no14"]
     glm_base = v4_arms["glm53__A_base"]["gm_no14"]
+    glm_rl = v4_arms["glm53__D_rl_cispo_v1"]["gm_no14"]
     ax1.axhline(ink_base, color=C_INK, linewidth=1.1, linestyle="--", alpha=0.85)
-    ax1.text(4.48, ink_base + 0.012, f"Inkling-2-Small Base ({ink_base:.2f}x)", color="#B45309", fontsize=8.1, ha="right", fontweight="bold")
+    ax1.text(0.02, ink_base + 0.02, f"Inkling Base ({ink_base:.2f}x)", color="#B45309", fontsize=7.9, ha="left", fontweight="bold")
     ax1.axhline(glm_base, color=C_GLM, linewidth=1.1, linestyle=":", alpha=0.85)
-    ax1.text(4.48, glm_base + 0.012, f"GLM-5.3-Flash Base ({glm_base:.2f}x)", color="#1D4ED8", fontsize=8.1, ha="right", fontweight="bold")
+    ax1.text(0.02, glm_base + 0.02, f"GLM-5.3 Base ({glm_base:.2f}x)", color="#1D4ED8", fontsize=7.9, ha="left", fontweight="bold")
+    ax1.axhline(glm_rl, color=C_OPUS, linewidth=1.0, linestyle="-.", alpha=0.75)
+    ax1.text(0.02, glm_rl + 0.02, f"GLM-5.3 +CISPO RL ({glm_rl:.2f}x)", color="#047857", fontsize=7.9, ha="left", fontweight="bold")
 
     for b, val in zip(bars1, gm19):
-        ax1.text(b.get_x() + b.get_width() / 2, val + 0.013, f"{val:.2f}x", ha="center", va="bottom", fontsize=8.6, fontweight="bold", color=C_INK_TEXT)
+        ax1.text(b.get_x() + b.get_width() / 2, val + 0.02, f"{val:.2f}x", ha="center", va="bottom", fontsize=8.2, fontweight="bold", color=C_INK_TEXT)
     for b, val in zip(bars2, l2gm):
-        ax1.text(b.get_x() + b.get_width() / 2, val + 0.013, f"{val:.2f}x", ha="center", va="bottom", fontsize=8.0, color=C_MUTED)
+        ax1.text(b.get_x() + b.get_width() / 2, val + 0.02, f"{val:.2f}x", ha="center", va="bottom", fontsize=7.6, color=C_MUTED)
 
-    # Cost & win sub-labels under bars
     xtick_labels = []
     for k, lbl, _ in order:
         a = arms[k]
         cost_str = "free" if a["free_tier"] else f"${a['est_cost_usd']:.2f}"
         xtick_labels.append(f"{lbl}\n{a['wins']}/20 | {cost_str}")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(xtick_labels, fontsize=8.0)
-    ax1.set_ylim(0.92, 1.56)
+    ax1.set_xticklabels(xtick_labels, fontsize=7.6)
+    ax1.set_ylim(0.92, 2.22)
     ax1.set_ylabel("Verified L4 GPU Speedup (geomean, higher is better)")
-    ax1.set_title("A. Verified GPU Speedup Across Naive AI Arms", pad=10)
+    ax1.set_title("A. Verified GPU Speedup Progression Across 7 Naive AI Arms", pad=10)
     ax1.grid(axis="y")
-    ax1.legend(loc="upper left", fontsize=8.3)
+    ax1.legend(loc="upper left", fontsize=8.2)
 
     # --- Panel B: Turn outcome breakdown (60 turns per arm) ---
     y_pos = np.arange(len(order))
@@ -177,9 +184,8 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     for k, lbl, _ in order:
         a = arms[k]
         t_cut = a["truncated"]
-        # In Hybrid, Flash Turn-2 cutoffs were rescued by Ultrafast so only remaining invalid/error turns failed.
-        if k == "naive_hybrid__H_flash_ultrafast_16k":
-            t_cut_plot = 0  # rescued into runnable candidates
+        if k in ("naive_hybrid__H_flash_ultrafast_16k", "naive_hybrid_v2__H2_strict_8k", "naive_hybrid_v3__H3_swarm_7k"):
+            t_cut_plot = 0
         else:
             t_cut_plot = t_cut
         kp = a["kept"]
@@ -207,32 +213,34 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     ax2.barh(y_pos, tr_a, left=keeps_a + rej_a + err_a + inv_a, height=h, color=C_TRUNC, label="Cutoff Truncated (0 code)")
 
     for i, (k, _, _) in enumerate(order):
-        a = arms[k]
         if tr_a[i] >= 8:
             mid = keeps_a[i] + rej_a[i] + err_a[i] + inv_a[i] + tr_a[i] / 2
-            ax2.text(mid, i, f"{tr_a[i]}/60\n({100*tr_a[i]/60:.0f}%)", ha="center", va="center", color="white", fontsize=8.2, fontweight="bold")
+            ax2.text(mid, i, f"{tr_a[i]}/60\n({100*tr_a[i]/60:.0f}%)", ha="center", va="center", color="white", fontsize=8.0, fontweight="bold")
         elif k == "naive_hybrid__H_flash_ultrafast_16k":
-            ax2.text(60.8, i, "18/20 Flash cutoffs\nrescued in 1.3s!", ha="left", va="center", color=C_NAIVE_HYB, fontsize=8.0, fontweight="bold")
+            ax2.text(60.8, i, "18/20 cutoffs\nrescued", ha="left", va="center", color=C_NAIVE_HYB, fontsize=7.8, fontweight="bold")
+        elif k == "naive_hybrid_v2__H2_strict_8k":
+            ax2.text(60.8, i, "41 SSE-8k caps\n19/60 kept", ha="left", va="center", color=C_NAIVE_H2, fontsize=7.8, fontweight="bold")
+        elif k == "naive_hybrid_v3__H3_swarm_7k":
+            ax2.text(60.8, i, "28/60 kept\n1 err (107 fixes)", ha="left", va="center", color=C_NAIVE_H3, fontsize=7.8, fontweight="bold")
         elif k == "naive_ultrafast__A_base_16k":
-            ax2.text(keeps_a[i] + rej_a[i] + err_a[i] / 2, i, f"{err_a[i]}/60 err", ha="center", va="center", color="#111827", fontsize=8.0, fontweight="bold")
+            ax2.text(keeps_a[i] + rej_a[i] + err_a[i] / 2, i, f"{err_a[i]}/60 err", ha="center", va="center", color="#111827", fontsize=7.9, fontweight="bold")
 
     ax2.set_yticks(y_pos)
-    ax2.set_yticklabels(short_labels, fontsize=8.5)
+    ax2.set_yticklabels(short_labels, fontsize=8.3)
     ax2.invert_yaxis()
-    ax2.set_xlim(0, 76)
+    ax2.set_xlim(0, 79)
     ax2.set_xticks([0, 15, 30, 45, 60])
     ax2.set_xlabel("Turns (out of 60 per arm)")
-    ax2.set_title("B. Why 16k Chokes Flash & How Hybrid Rescues It", pad=10)
+    ax2.set_title("B. Turn Outcomes: From 72% Cutoffs to 28/60 Keeps", pad=10)
     ax2.grid(axis="x")
     ax2.legend(loc="upper center", bbox_to_anchor=(0.45, -0.17), ncol=3, fontsize=8.0)
 
     fig.text(
         0.5,
         0.015,
-        "Note: 19-op geomean excludes 1 algebraic GEMM-to-GEMV outlier (task #14: 8.7x–62.5x); all-20 geomeans: "
-        "Ultrafast 1.12x, Flash 16k 1.30x, Flash+130K 1.30x, Hybrid 1.33x, Flash 32k 1.33x.",
+        "All-20 geomeans (incl. task #14): Flash 16k 1.30x, Hybrid v1 1.33x, Hybrid v2 (strict 3 evals) 1.99x, Hybrid v3* (test-time swarm: 244 fast screens + 52 official evals) 2.33x.",
         ha="center",
-        fontsize=8.2,
+        fontsize=8.1,
         color=C_MUTED,
         style="italic",
     )
@@ -265,9 +273,9 @@ def make_fig2_pareto_and_cache(naive_sb: dict[str, Any], v4_arms: dict[str, Any]
 
     # --- Panel A: Cost vs Verified Speedup Pareto ---
     v4_points = [
-        ("GLM-5.3 Base", v4_arms["glm53__A_base"], C_GLM, "o", (8, 3)),
-        ("GLM-5.3 +CISPO RL", v4_arms["glm53__D_rl_cispo_v1"], C_GLM, "D", (8, 4)),
-        ("Inkling-2S Base", v4_arms["inkling2s__A_base"], C_INK, "o", (8, 4)),
+        ("GLM-5.3 Base", v4_arms["glm53__A_base"], C_GLM, "o", (-72, -3)),
+        ("GLM-5.3 +CISPO RL", v4_arms["glm53__D_rl_cispo_v1"], C_GLM, "D", (10, -2)),
+        ("Inkling-2S Base", v4_arms["inkling2s__A_base"], C_INK, "o", (9, -3)),
         ("Inkling-2S +GSPO v4", v4_arms["inkling2s__D_rl_v4_s10_16k"], C_INK, "D", (8, 5)),
         ("Opus 5.5 Base", v4_arms["opus55__A_base_fixedtb"], C_OPUS, "s", (-70, -16)),
         ("Opus 5.5 +KB", v4_arms["opus55__B_lxe"], C_OPUS, "s", (-72, 6)),
@@ -282,27 +290,39 @@ def make_fig2_pareto_and_cache(naive_sb: dict[str, Any], v4_arms: dict[str, Any]
         ("Naive Flash 16k", n_arms["naive_flash__A_base_16k"], C_NAIVE_16K, "o", (-64, -17)),
         ("Naive Flash +130K", n_arms["naive_flash__B_cached130k_16k"], C_NAIVE_CACHE, "s", (10, -4)),
         ("Naive Flash 32k", n_arms["naive_flash__A_base_32k"], C_NAIVE_32K, "^", (10, 0)),
-        ("Naive Hybrid (16k)", n_arms["naive_hybrid__H_flash_ultrafast_16k"], C_NAIVE_HYB, "*", (-90, -14)),
+        ("Hybrid v1 (16k)", n_arms["naive_hybrid__H_flash_ultrafast_16k"], C_NAIVE_HYB, "P", (-76, -15)),
+        ("Hybrid v2 (SSE-8k)", n_arms["naive_hybrid_v2__H2_strict_8k"], C_NAIVE_H2, "*", (10, -4)),
+        ("Hybrid v3* (Swarm)", n_arms["naive_hybrid_v3__H3_swarm_7k"], C_NAIVE_H3, "*", (10, 2)),
     ]
     for label, d, col, mk, (dx, dy) in naive_points:
-        sz = 165 if mk == "*" else 80
+        sz = 175 if mk == "*" else 80
         ax1.scatter(d["est_cost_usd"], d["gm_no14"], color=col, marker=mk, s=sz, edgecolor="#111827", linewidth=0.8, zorder=5)
-        ax1.annotate(label, (d["est_cost_usd"], d["gm_no14"]), xytext=(dx, dy), textcoords="offset points", fontsize=8.2, color=col, fontweight="bold")
+        ax1.annotate(label, (d["est_cost_usd"], d["gm_no14"]), xytext=(dx, dy), textcoords="offset points", fontsize=8.0, color=col, fontweight="bold")
 
-    # Arrow from Flash 16k -> Hybrid Rescue
+    # Progression arrows: Flash 16k -> Hybrid v2 (strict) -> Hybrid v3* (swarm)
     f16 = n_arms["naive_flash__A_base_16k"]
-    hyb = n_arms["naive_hybrid__H_flash_ultrafast_16k"]
+    h2 = n_arms["naive_hybrid_v2__H2_strict_8k"]
+    h3 = n_arms["naive_hybrid_v3__H3_swarm_7k"]
     ax1.annotate(
         "",
-        xy=(hyb["est_cost_usd"], hyb["gm_no14"]),
+        xy=(h2["est_cost_usd"], h2["gm_no14"]),
         xytext=(f16["est_cost_usd"], f16["gm_no14"]),
-        arrowprops={"arrowstyle": "->", "color": C_NAIVE_HYB, "lw": 1.6, "ls": "--"},
+        arrowprops={"arrowstyle": "->", "color": C_NAIVE_H2, "lw": 1.6, "ls": "--"},
         zorder=3,
     )
-    ax1.text(0.285, 1.165, "-50% cost\n+13% GM", fontsize=7.6, color=C_NAIVE_HYB, ha="center", fontweight="bold")
-
+    ax1.annotate(
+        "",
+        xy=(h3["est_cost_usd"], h3["gm_no14"]),
+        xytext=(h2["est_cost_usd"], h2["gm_no14"]),
+        arrowprops={"arrowstyle": "->", "color": C_NAIVE_H3, "lw": 1.5, "ls": ":"},
+        zorder=3,
+    )
+    ax1.text(0.42, 1.48, "-58% cost\n+57% GM", fontsize=7.8, color=C_NAIVE_H2, ha="left", fontweight="bold")
     ax1.set_xscale("log")
-    ax1.set_xlim(0.042, 15.0)
+    ax1.set_xlim(0.032, 15.0)
+    ax1.set_xticks([0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0])
+    ax1.set_xticklabels(["$0.05", "$0.10", "$0.25", "$0.50", "$1", "$2", "$5", "$10"])
+    ax1.minorticks_off()
     ax1.set_ylim(0.90, 3.12)
     ax1.set_xlabel("Estimated API Cost per 20-Op Run (USD, log scale)")
     ax1.set_ylabel("Verified 19-Op L4 GPU Geomean Speedup")
@@ -366,11 +386,13 @@ def make_fig3_per_task(naive_sb: dict[str, Any]) -> None:
     short_names = [t.split("-", 3)[-1].replace("_", " ").strip() for t in tasks]
 
     col_labels = [
-        "Ultrafast\n(non-thinking)",
+        "Ultrafast\n(non-think)",
         "Flash Bare\n(16k)",
-        "Flash +130K\n(16k)",
-        "Hybrid Rescue\n(16k)",
+        "Flash+130K\n(16k)",
+        "Hybrid v1\n(16k)",
         "Flash Bare\n(32k)",
+        "Hybrid v2\n(SSE-8k)",
+        "Hybrid v3*\n(UF Swarm)",
     ]
     mat = np.zeros((len(tasks), len(arms)), dtype=float)
     for j, a in enumerate(arms):
@@ -380,7 +402,7 @@ def make_fig3_per_task(naive_sb: dict[str, Any]) -> None:
     # Log-scaled color intensity clipped at 4.0x so task #14 (62x) doesn't wash out 1.2x-3.0x wins
     vis = np.log2(np.clip(mat, 1.0, 4.0))
 
-    fig, ax = plt.subplots(figsize=(10.5, 8.6))
+    fig, ax = plt.subplots(figsize=(12.6, 8.8))
     im = ax.imshow(vis, aspect="auto", cmap="YlGn", vmin=0.0, vmax=2.0)
 
     for i in range(len(tasks)):
@@ -389,19 +411,19 @@ def make_fig3_per_task(naive_sb: dict[str, Any]) -> None:
             txt = f"{val:.2f}x" if val < 10.0 else f"{val:.1f}x"
             weight = "bold" if val >= 1.15 else "normal"
             col = "white" if vis[i, j] >= 1.35 else (C_INK_TEXT if val > 1.001 else "#9CA3AF")
-            ax.text(j, i, txt, ha="center", va="center", fontsize=8.4, fontweight=weight, color=col)
+            ax.text(j, i, txt, ha="center", va="center", fontsize=8.3, fontweight=weight, color=col)
 
-    # Highlight the 5-task 32k T1 diagnostic HingeLoss 7.58x callout on the right margin
     ax.set_xticks(np.arange(len(arms)))
-    ax.set_xticklabels(col_labels, fontsize=9.0, fontweight="bold")
+    ax.set_xticklabels(col_labels, fontsize=8.7, fontweight="bold")
     ax.xaxis.tick_top()
     ax.set_yticks(np.arange(len(tasks)))
     ax.set_yticklabels([f"{'L1' if t.startswith('kb-l1-') else 'L2'} | {n}" for t, n in zip(tasks, short_names)], fontsize=8.3)
 
-    # Horizontal divider between L1 and L2
+    # Horizontal divider between L1 and L2; vertical divider before test-time swarm
     ax.axhline(9.5, color="#111827", linewidth=1.4)
+    ax.axvline(5.5, color="#4B5563", linewidth=1.2, linestyle="--")
     ax.set_title(
-        "Per-Op Verified NVIDIA L4 Speedups Across All 5 Naive AI Arms (20 KernelBench Ops)",
+        "Per-Op Verified NVIDIA L4 Speedups Across All 7 Naive AI Arms (20 KernelBench Ops)",
         fontsize=12.0,
         fontweight="bold",
         pad=32,

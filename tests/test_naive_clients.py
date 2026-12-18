@@ -181,3 +181,33 @@ def test_cached_context_injection_in_hill_climb_and_trap_eval(tmp_path: Path) ->
     assert len(trap_llm.calls) == 2
     assert "STATIC_TRAP_HANDBOOK" in trap_llm.calls[0][0]["content"]
     assert trap_llm.calls[0][0]["content"] == trap_llm.calls[1][0]["content"]
+
+
+def test_sse_client_side_reasoning_cap() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        events = [
+            {"choices": [{"delta": {"reasoning_content": f"tok{i} "}, "finish_reason": None}]}
+            for i in range(1, 20)
+        ]
+        events.append({"choices": [{"delta": {"content": "FINAL_NEVER_REACHED"}, "finish_reason": "stop"}]})
+        return _sse_response(events)
+
+    client = OpenAICompatClient(
+        base_url=NAIVE_BASE_URL,
+        api_key="sk-nv-test",
+        model="naive-n0.5-flash",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    resp = client.chat(
+        [{"role": "user", "content": "plan a kernel"}],
+        max_tokens=16384,
+        max_reasoning_tokens=5,
+    )
+    assert resp.finish_reason == "reasoning_cap"
+    assert resp.text == ""
+    assert resp.reasoning_content is not None
+    assert "tok1" in resp.reasoning_content
+    assert "tok19" not in resp.reasoning_content
+    assert resp.reasoning_tokens >= 5
+    assert resp.completion_tokens == resp.reasoning_tokens
+    assert resp.prompt_tokens > 0

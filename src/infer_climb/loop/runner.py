@@ -90,6 +90,7 @@ class OpenAICompatClient:
         client: httpx.Client | None = None,
         extra_body: dict[str, Any] | None = None,
         stream: bool | None = None,
+        max_reasoning_tokens: int | None = None,
     ) -> None:
         base = base_url.rstrip("/")
         self.url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
@@ -105,6 +106,7 @@ class OpenAICompatClient:
         self.extra_body = extra_body or {}
         # Stream on naive.ai by default so 16k reasoning responses (~350s) never hit proxy idle timeouts.
         self.stream = ("naive.ai" in self.url) if stream is None else stream
+        self.max_reasoning_tokens = max_reasoning_tokens
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout)
 
@@ -132,6 +134,7 @@ class OpenAICompatClient:
         temperature: float = 0.0,
         max_tokens: int = DEFAULT_MAX_TOKENS,
         seed: int | None = None,
+        max_reasoning_tokens: int | None = None,
     ) -> LLMResponse:
         headers = {"Content-Type": "application/json"}
         if self.api_key:  # local servers usually need none
@@ -146,6 +149,7 @@ class OpenAICompatClient:
             body["seed"] = seed
         body.update(self.extra_body)
 
+        reasoning_cap = self.max_reasoning_tokens if max_reasoning_tokens is None else max_reasoning_tokens
         if self.stream:
             body["stream"] = True
             body["stream_options"] = {"include_usage": True}
@@ -169,6 +173,9 @@ class OpenAICompatClient:
                         reasoning_parts: list[str] = []
                         usage: dict[str, Any] = {}
                         finish_reason: str | None = None
+                        reasoning_chunks = 0
+                        reasoning_chars = 0
+                        capped_early = False
                         for raw_line in resp.iter_lines():
                             line = raw_line.strip()
                             if not line or not line.startswith("data:"):
@@ -194,16 +201,35 @@ class OpenAICompatClient:
                             rc = delta.get("reasoning_content") or delta.get("reasoning")
                             tc = delta.get("content")
                             if rc:
-                                reasoning_parts.append(str(rc))
+                                rc_s = str(rc)
+                                reasoning_parts.append(rc_s)
+                                reasoning_chunks += 1
+                                reasoning_chars += len(rc_s)
+                                if reasoning_cap and not text_parts:
+                                    # Empirically ~0.92 SSE chunks/tok and ~3.0 chars/tok on api.naive.ai.
+                                    est_tok = max(reasoning_chunks, reasoning_chars // 3)
+                                    if est_tok >= reasoning_cap:
+                                        finish_reason = "reasoning_cap"
+                                        capped_early = True
+                                        break
                             if tc:
                                 text_parts.append(str(tc))
+                    est_prompt = max(1, sum(len(m.get("content") or "") for m in messages) // 4)
+                    est_reasoning = max(reasoning_chunks, reasoning_chars // 3)
+                    r_tok = _usage_detail(usage, "completion_tokens_details", "reasoning_tokens")
+                    c_tok = int(usage.get("completion_tokens") or 0)
+                    p_tok = int(usage.get("prompt_tokens") or 0)
+                    if capped_early:
+                        r_tok = r_tok or est_reasoning
+                        c_tok = c_tok or est_reasoning
+                        p_tok = p_tok or est_prompt
                     return LLMResponse(
                         text="".join(text_parts),
-                        prompt_tokens=int(usage.get("prompt_tokens") or 0),
-                        completion_tokens=int(usage.get("completion_tokens") or 0),
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
                         reasoning_content="".join(reasoning_parts) or None,
                         finish_reason=finish_reason,
-                        reasoning_tokens=_usage_detail(usage, "completion_tokens_details", "reasoning_tokens"),
+                        reasoning_tokens=r_tok,
                         cached_tokens=(
                             _usage_detail(usage, "prompt_tokens_details", "cached_tokens")
                             or int(usage.get("cache_read_input_tokens") or 0)
