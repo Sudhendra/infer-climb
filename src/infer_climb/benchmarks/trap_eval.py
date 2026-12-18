@@ -86,6 +86,8 @@ class TrapEvalReport(BaseModel):
     exclude_projects: list[str] = Field(default_factory=list)
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
     # With repeats > 1 the headline fields score the per-case majority vote across repeats.
     repeats: int = 1
     repeat_accuracies: list[float] = Field(default_factory=list)
@@ -315,6 +317,7 @@ def run_trap_eval(
     repeats: int = 1,
     max_workers: int = 4,
     cases_out: Path | None = None,
+    cached_context: str | None = None,
 ) -> TrapEvalReport:
     """Ask ``llm`` to label every case and score the answers. Held-out fields are never sent.
 
@@ -337,6 +340,8 @@ def run_trap_eval(
         exclude_ids = frozenset(c.reference_technique_id for c in cases if c.reference_technique_id)
         exclude_projects = CLEAN_EXCLUDE_PROJECTS
     system = trap_system_prompt(arm)
+    if cached_context and cached_context.strip():
+        system = f"{system}\n\n{cached_context.strip()}"
     model = getattr(llm, "model", "unknown")
 
     lock = threading.Lock()
@@ -399,8 +404,16 @@ def run_trap_eval(
         return row
 
     jobs = [(r, c) for r in range(repeats) for c in cases]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        rows = list(pool.map(lambda job: _one(*job), jobs))
+    rows: list[dict[str, Any]] = []
+    if cached_context and cached_context.strip() and max_workers > 1 and len(jobs) > 1:
+        # Warm the long-context prefix cache once before fanning out across parallel workers.
+        rows.append(_one(*jobs[0]))
+        remaining_jobs = jobs[1:]
+    else:
+        remaining_jobs = jobs
+    if remaining_jobs:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            rows.extend(pool.map(lambda job: _one(*job), remaining_jobs))
 
     by_repeat = [{row["case_id"]: row["pred"] for row in rows if row["repeat"] == r} for r in range(repeats)]
     voted = {c.id: _majority_vote([by_repeat[r][c.id] for r in range(repeats)]) for c in cases}
@@ -423,6 +436,8 @@ def run_trap_eval(
         "exclude_projects": sorted(exclude_projects),
         "prompt_tokens": sum(row.get("prompt_tokens", 0) for row in rows),
         "completion_tokens": sum(row.get("completion_tokens", 0) for row in rows),
+        "cached_tokens": sum(row.get("cached_tokens", 0) for row in rows),
+        "reasoning_tokens": sum(row.get("reasoning_tokens", 0) for row in rows),
         "repeats": repeats,
         "repeat_accuracies": repeat_acc,
     }

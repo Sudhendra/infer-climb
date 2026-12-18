@@ -23,6 +23,7 @@ from infer_climb.benchmarks.trap_eval import (
     score_trap_predictions,
 )
 from infer_climb.loop.method_prompt import ARMS
+from infer_climb.loop.naive_ultrafast import NaiveUltrafastClient
 from infer_climb.loop.providers import (
     AnthropicMessagesClient,
     GeminiGenerateContentClient,
@@ -54,6 +55,7 @@ app = typer.Typer(
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
+NAIVE_BASE_URL = "https://api.naive.ai/v1"
 KB_ERROR_EXIT = 3
 
 
@@ -77,9 +79,12 @@ def _check_arm(arm: str) -> str:
 
 
 def _resolve_base_url(model: str, base_url: str) -> str:
-    """Fireworks model ids go to Fireworks unless a base URL was given explicitly."""
-    if model.startswith("accounts/fireworks/") and base_url == DEFAULT_BASE_URL:
-        return FIREWORKS_BASE_URL
+    """Route provider-prefixed model ids to their native endpoints unless overridden."""
+    if base_url == DEFAULT_BASE_URL:
+        if model.startswith("accounts/fireworks/"):
+            return FIREWORKS_BASE_URL
+        if model.startswith("naive-"):
+            return NAIVE_BASE_URL
     return base_url
 
 
@@ -117,6 +122,8 @@ def _make_llm(
         return AnthropicMessagesClient(model=model, api_key=api_key, reasoning_effort=reasoning_effort)
     if model.startswith(("gemini-", "google/")) and base_url == DEFAULT_BASE_URL:
         return GeminiGenerateContentClient(model=model, api_key=api_key, reasoning_effort=reasoning_effort)
+    if model in ("naive-ultrafast", "naive-rt") or model.startswith("naive-ultrafast"):
+        return NaiveUltrafastClient(model=model, api_key=api_key)
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else None
     return OpenAICompatClient(
         base_url=_resolve_base_url(model, base_url),
@@ -233,6 +240,9 @@ def trap_eval(
     seed: Optional[int] = typer.Option(42, help="Sampling seed (repeat r uses seed + r)."),
     repeats: int = typer.Option(1, min=1, help="Identical runs per case; >1 reports mean/std and A/A agreement."),
     workers: int = typer.Option(4, min=1, help="Concurrent requests."),
+    cached_context: Optional[Path] = typer.Option(
+        None, exists=True, dir_okay=False, help="Static long-context handbook appended to the system prompt for prefix caching."
+    ),
 ) -> None:
     """Score a model (or a predictions file) on the eval-only trap suite."""
     if arm not in TRAP_ARMS:
@@ -247,10 +257,11 @@ def trap_eval(
             if model == "mock"
             else _make_llm(model, base_url, api_key, reasoning_effort=reasoning_effort, hf_tokenizer=hf_tokenizer)
         )
+        static_ctx = cached_context.read_text(encoding="utf-8") if cached_context is not None else None
         try:
             report = run_trap_eval(
                 cases, llm, arm, kb=kb, max_tokens=max_tokens, temperature=temperature, seed=seed,
-                repeats=repeats, max_workers=workers, cases_out=cases_out,
+                repeats=repeats, max_workers=workers, cases_out=cases_out, cached_context=static_ctx,
             )
         finally:
             if hasattr(llm, "close"):
@@ -420,6 +431,9 @@ def run(
     aa_reps: int = typer.Option(3, min=1, help="A/A harness runs per task for --calibrate-aa."),
     workers: int = typer.Option(1, min=1, help="Concurrent tasks (e.g. 8 with --executor modal --deployed)."),
     resume: bool = typer.Option(False, "--resume", help="Skip tasks already having >= max_turns rows in --out."),
+    cached_context: Optional[Path] = typer.Option(
+        None, exists=True, dir_okay=False, help="Static long-context handbook appended to the system prompt for prefix caching."
+    ),
 ) -> None:
     """Run multi-turn hill-climbing episodes and append trajectories to --out."""
     _check_arm(arm)
@@ -457,6 +471,7 @@ def run(
         max_tokens=max_tokens,
         temperature=temperature,
         seed=seed,
+        cached_context_path=str(cached_context) if cached_context is not None else None,
     )
     logger = TrajectoryLogger(out)
     kb_errors = 0
@@ -484,8 +499,16 @@ def run(
                     f"truncated={s['truncated_turns']} kb_errors={s['kb_errors']} aa_band={task_cfg.aa_band:.4f}"
                 )
         else:
+            import time as _time
+
+            def _run_indexed(idx: int, task: TaskSpec) -> tuple[TaskSpec, HillClimbConfig, dict[str, Any]]:
+                if idx > 0 and cached_context is not None:
+                    # Let worker 0 complete cold prefill (~10s) so workers 1..N hit the warm prefix cache.
+                    _time.sleep(15.0)
+                return _run_one(task)
+
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [pool.submit(_run_one, t) for t in tasks]
+                futs = [pool.submit(_run_indexed, idx, t) for idx, t in enumerate(tasks)]
                 for fut in as_completed(futs):
                     t, task_cfg, res = fut.result()
                     s = res["summary"]

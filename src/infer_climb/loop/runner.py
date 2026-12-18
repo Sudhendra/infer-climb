@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import difflib
+import json
 import os
 import random
 import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import httpx
@@ -83,19 +85,32 @@ class OpenAICompatClient:
         base_url: str,
         api_key: str | None = None,
         model: str = "",
-        timeout: float = 300.0,
+        timeout: float = 600.0,
         max_retries: int = 8,
         client: httpx.Client | None = None,
         extra_body: dict[str, Any] | None = None,
+        stream: bool | None = None,
     ) -> None:
         base = base_url.rstrip("/")
         self.url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
-        env_key = "FIREWORKS_API_KEY" if "fireworks.ai" in self.url else "OPENAI_API_KEY"
+        if "fireworks.ai" in self.url:
+            env_key = "FIREWORKS_API_KEY"
+        elif "naive.ai" in self.url:
+            env_key = "NAIVE_API_KEY"
+        else:
+            env_key = "OPENAI_API_KEY"
         self.api_key = api_key or os.environ.get(env_key)
         self.model = model
         self.max_retries = max_retries
         self.extra_body = extra_body or {}
+        # Stream on naive.ai by default so 16k reasoning responses (~350s) never hit proxy idle timeouts.
+        self.stream = ("naive.ai" in self.url) if stream is None else stream
+        self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout)
+
+    def close(self) -> None:
+        if self._owns_client:
+            self._client.close()
 
     @staticmethod
     def _backoff(attempt: int, retry_after: str | None = None) -> None:
@@ -131,9 +146,75 @@ class OpenAICompatClient:
             body["seed"] = seed
         body.update(self.extra_body)
 
+        if self.stream:
+            body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
+
         t0 = time.monotonic()
         for attempt in range(self.max_retries + 1):
             final = attempt >= self.max_retries
+            if self.stream:
+                try:
+                    with self._client.stream("POST", self.url, headers=headers, json=body) as resp:
+                        if resp.status_code in _RETRY_STATUS and not final:
+                            resp.read()
+                            self._backoff(attempt, resp.headers.get("retry-after"))
+                            continue
+                        if resp.status_code >= 400:
+                            err_text = resp.read().decode("utf-8", errors="replace")[:500]
+                            if self.api_key:
+                                err_text = err_text.replace(self.api_key, "<redacted>")
+                            raise LLMError(f"HTTP {resp.status_code} from {self.url}: {err_text}")
+                        text_parts: list[str] = []
+                        reasoning_parts: list[str] = []
+                        usage: dict[str, Any] = {}
+                        finish_reason: str | None = None
+                        for raw_line in resp.iter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                ev = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            if not isinstance(ev, dict):
+                                continue
+                            if isinstance(ev.get("usage"), dict):
+                                usage = ev["usage"]
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            c0 = choices[0]
+                            if c0.get("finish_reason"):
+                                finish_reason = c0["finish_reason"]
+                            delta = c0.get("delta") or {}
+                            rc = delta.get("reasoning_content") or delta.get("reasoning")
+                            tc = delta.get("content")
+                            if rc:
+                                reasoning_parts.append(str(rc))
+                            if tc:
+                                text_parts.append(str(tc))
+                    return LLMResponse(
+                        text="".join(text_parts),
+                        prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                        completion_tokens=int(usage.get("completion_tokens") or 0),
+                        reasoning_content="".join(reasoning_parts) or None,
+                        finish_reason=finish_reason,
+                        reasoning_tokens=_usage_detail(usage, "completion_tokens_details", "reasoning_tokens"),
+                        cached_tokens=(
+                            _usage_detail(usage, "prompt_tokens_details", "cached_tokens")
+                            or int(usage.get("cache_read_input_tokens") or 0)
+                        ),
+                        wall_s=time.monotonic() - t0,
+                    )
+                except httpx.TransportError as exc:
+                    if final:
+                        raise LLMError(f"{type(exc).__name__} after {attempt + 1} attempts: {exc}") from exc
+                    self._backoff(attempt)
+                    continue
             try:
                 resp = self._client.post(self.url, headers=headers, json=body)
             except httpx.TransportError as exc:
@@ -158,7 +239,10 @@ class OpenAICompatClient:
                     reasoning_content=message.get("reasoning_content") or message.get("reasoning") or None,
                     finish_reason=choice.get("finish_reason"),
                     reasoning_tokens=_usage_detail(usage, "completion_tokens_details", "reasoning_tokens"),
-                    cached_tokens=_usage_detail(usage, "prompt_tokens_details", "cached_tokens"),
+                    cached_tokens=(
+                        _usage_detail(usage, "prompt_tokens_details", "cached_tokens")
+                        or int(usage.get("cache_read_input_tokens") or 0)
+                    ),
                     wall_s=time.monotonic() - t0,
                 )
             except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
@@ -257,6 +341,7 @@ class HillClimbConfig(BaseModel):
     temperature: float = 0.0
     max_tokens: int = DEFAULT_MAX_TOKENS
     seed: int | None = None
+    cached_context_path: str | None = None
 
 
 def _diff_text(old: str, new: str) -> str:
@@ -304,6 +389,10 @@ def run_hill_climb(
     """
     use_kb = cfg.use_lxe_kb and kb is not None
     system = build_system_prompt(cfg.arm, include_lxe_tool=use_kb)
+    if cfg.cached_context_path:
+        static_ctx = Path(cfg.cached_context_path).read_text(encoding="utf-8").strip()
+        if static_ctx:
+            system = f"{system}\n\n{static_ctx}"
     require_bound = arm_requires_bound(cfg.arm)
     show_dead_list = arm_shows_dead_list(cfg.arm)
     is_diff = task.metadata.get("candidate_format") == "diff"

@@ -1,0 +1,533 @@
+{
+  "out_path": "runs/naive_n05_flash/cached_gpu_notes_105k.md",
+  "sha256": "ab92c10335cb68145173a707be896a21b0d99f05b430d94ea5152148c154e407",
+  "total_scanned": 812,
+  "selected_docs": 55,
+  "total_chars": 436366,
+  "approx_tokens_div4": 109091,
+  "excluded_counts": {
+    "blocked_project": 336,
+    "blocked_trap_ref_id": 29,
+    "other_category": 140
+  },
+  "blocked_trap_ref_ids_count": 29,
+  "blocked_projects": [
+    "muse-kernel",
+    "muse-serving",
+    "other:sudhendra-okc-2026"
+  ],
+  "zero_leakage_verified": true,
+  "per_category_counts": {
+    "low-level-gpu": 5,
+    "launch-fusion": 5,
+    "gemm-gemv": 5,
+    "methodology": 4,
+    "attention-kernels": 4,
+    "moe": 4,
+    "numerics": 4,
+    "serving-system": 4,
+    "kv-cache": 4,
+    "multi-gpu": 4,
+    "prefill-batching": 4,
+    "speculative": 4,
+    "quant-weights": 4
+  },
+  "docs": [
+    {
+      "id": "amd-dpp-wave-reductions",
+      "category": "low-level-gpu",
+      "projects": [
+        "dsx"
+      ],
+      "chars": 6642
+    },
+    {
+      "id": "cooperative-single-launch-draft-steps",
+      "category": "launch-fusion",
+      "projects": [
+        "other:sglang"
+      ],
+      "chars": 8627
+    },
+    {
+      "id": "amd-native-lora-decode-kernels",
+      "category": "gemm-gemv",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 5682
+    },
+    {
+      "id": "adapter-overlay-reference-parity",
+      "category": "methodology",
+      "projects": [
+        "pocket-engine",
+        "q4x",
+        "q38x"
+      ],
+      "chars": 8469
+    },
+    {
+      "id": "amd-mfma-attention-transposed-scores",
+      "category": "attention-kernels",
+      "projects": [
+        "pocket-engine",
+        "dsx"
+      ],
+      "chars": 9567
+    },
+    {
+      "id": "adaptive-gpu-expert-cache",
+      "category": "moe",
+      "projects": [
+        "dsx",
+        "qfnx",
+        "other:strata"
+      ],
+      "chars": 17112
+    },
+    {
+      "id": "avoid-slow-libm-and-fp64-in-hot-kernels",
+      "category": "numerics",
+      "projects": [
+        "dsx",
+        "q4x"
+      ],
+      "chars": 6896
+    },
+    {
+      "id": "agent-harness-cacheable-history",
+      "category": "serving-system",
+      "projects": [
+        "dsx"
+      ],
+      "chars": 4828
+    },
+    {
+      "id": "compressed-window-kv-speculative-rewind",
+      "category": "kv-cache",
+      "projects": [
+        "dsx",
+        "other:project-maya (studied by dsx)",
+        "q4x"
+      ],
+      "chars": 8654
+    },
+    {
+      "id": "compressed-activation-exchange-over-pcie",
+      "category": "multi-gpu",
+      "projects": [
+        "q4x",
+        "qfnx"
+      ],
+      "chars": 8334
+    },
+    {
+      "id": "async-overlap-scheduler-unneeded",
+      "category": "prefill-batching",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 4981
+    },
+    {
+      "id": "burst-edit-predicted-outputs",
+      "category": "speculative",
+      "projects": [
+        "q4x",
+        "q38x"
+      ],
+      "chars": 8698
+    },
+    {
+      "id": "byte-permute-register-lut-decode",
+      "category": "quant-weights",
+      "projects": [
+        "dsx",
+        "pocket-engine",
+        "other:lucebox (studied by dsx)",
+        "other:strata"
+      ],
+      "chars": 11573
+    },
+    {
+      "id": "amd-xcd-l2-coherence-and-fence-cost",
+      "category": "low-level-gpu",
+      "projects": [
+        "dsx",
+        "pocket-engine"
+      ],
+      "chars": 10460
+    },
+    {
+      "id": "cuda-graphs-per-verify-width",
+      "category": "launch-fusion",
+      "projects": [
+        "q4x",
+        "q38x",
+        "other:nanbeige"
+      ],
+      "chars": 8127
+    },
+    {
+      "id": "amd-wvsplitk-gemv-decode-lessons",
+      "category": "gemm-gemv",
+      "projects": [
+        "pocket-engine",
+        "volta",
+        "dsx"
+      ],
+      "chars": 8939
+    },
+    {
+      "id": "agent-coding-gauntlet-e2e",
+      "category": "methodology",
+      "projects": [
+        "q4x",
+        "qfnx",
+        "dsx",
+        "volta",
+        "other:nanbeige"
+      ],
+      "chars": 11130
+    },
+    {
+      "id": "attention-output-gate-fused-epilogue",
+      "category": "attention-kernels",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 6173
+    },
+    {
+      "id": "cpu-gpu-split-of-ram-resident-experts",
+      "category": "moe",
+      "projects": [
+        "dsx",
+        "qfnx",
+        "other:strata"
+      ],
+      "chars": 14802
+    },
+    {
+      "id": "batch-invariant-gemm-numerics",
+      "category": "numerics",
+      "projects": [
+        "other:nanbeige",
+        "pocket-engine"
+      ],
+      "chars": 6305
+    },
+    {
+      "id": "agent-tool-loop-repetition-mitigations",
+      "category": "serving-system",
+      "projects": [
+        "dsx",
+        "volta"
+      ],
+      "chars": 6919
+    },
+    {
+      "id": "cpu-kv-offload-tier-geometry-and-token-sizing",
+      "category": "kv-cache",
+      "projects": [
+        "other:hyperqwen"
+      ],
+      "chars": 6606
+    },
+    {
+      "id": "cublas-second-gpu-handle-init",
+      "category": "multi-gpu",
+      "projects": [
+        "q4x"
+      ],
+      "chars": 5423
+    },
+    {
+      "id": "conservative-kv-admission-no-preemption",
+      "category": "prefill-batching",
+      "projects": [
+        "switchyard"
+      ],
+      "chars": 4257
+    },
+    {
+      "id": "cuda-graph-draft-loop",
+      "category": "speculative",
+      "projects": [
+        "q4x",
+        "q38x",
+        "volta"
+      ],
+      "chars": 7095
+    },
+    {
+      "id": "codebook-screening-gaussian-rd-bound",
+      "category": "quant-weights",
+      "projects": [
+        "dsx"
+      ],
+      "chars": 8595
+    },
+    {
+      "id": "branch-free-loads-before-branches",
+      "category": "low-level-gpu",
+      "projects": [
+        "pocket-engine",
+        "sass"
+      ],
+      "chars": 7347
+    },
+    {
+      "id": "fused-residual-add-rmsnorm",
+      "category": "launch-fusion",
+      "projects": [
+        "pocket-engine",
+        "q38x",
+        "q4x",
+        "switchyard"
+      ],
+      "chars": 7266
+    },
+    {
+      "id": "cp-async-cg-ldmatrix-small-m-gemv",
+      "category": "gemm-gemv",
+      "projects": [
+        "q4x",
+        "dsx",
+        "qfnx"
+      ],
+      "chars": 7777
+    },
+    {
+      "id": "avoid-unlicensed-nvidia-re-dumps",
+      "category": "methodology",
+      "projects": [
+        "sass"
+      ],
+      "chars": 6262
+    },
+    {
+      "id": "device-dependent-attention-tile-shapes",
+      "category": "attention-kernels",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 5051
+    },
+    {
+      "id": "dense-per-expert-host-dispatch-tables",
+      "category": "moe",
+      "projects": [
+        "qfnx"
+      ],
+      "chars": 6094
+    },
+    {
+      "id": "coarse-block-int8-activation-quant",
+      "category": "numerics",
+      "projects": [
+        "dsx"
+      ],
+      "chars": 5586
+    },
+    {
+      "id": "announced-load-prewarm",
+      "category": "serving-system",
+      "projects": [
+        "other:bullettrain"
+      ],
+      "chars": 5671
+    },
+    {
+      "id": "cross-layer-kv-source-layers",
+      "category": "kv-cache",
+      "projects": [
+        "volta"
+      ],
+      "chars": 5592
+    },
+    {
+      "id": "dgx1-hybrid-cube-topology-collectives",
+      "category": "multi-gpu",
+      "projects": [
+        "volta"
+      ],
+      "chars": 8405
+    },
+    {
+      "id": "fixed-batch-window-bounded-queue",
+      "category": "prefill-batching",
+      "projects": [
+        "switchyard"
+      ],
+      "chars": 4276
+    },
+    {
+      "id": "dspark-builtin-block-draft-layers",
+      "category": "speculative",
+      "projects": [
+        "dsx",
+        "volta"
+      ],
+      "chars": 13436
+    },
+    {
+      "id": "dense-4bit-fp16-scale-per-16",
+      "category": "quant-weights",
+      "projects": [
+        "volta"
+      ],
+      "chars": 5791
+    },
+    {
+      "id": "cupti-dump-vendor-runtime-kernels",
+      "category": "low-level-gpu",
+      "projects": [
+        "sass"
+      ],
+      "chars": 6063
+    },
+    {
+      "id": "graph-capturable-device-side-params",
+      "category": "launch-fusion",
+      "projects": [
+        "dsx",
+        "q4x",
+        "volta",
+        "pocket-engine"
+      ],
+      "chars": 8765
+    },
+    {
+      "id": "cp-async-weight-staging-bytes-in-flight",
+      "category": "gemm-gemv",
+      "projects": [
+        "dsx"
+      ],
+      "chars": 8283
+    },
+    {
+      "id": "batch-invariance-score-test",
+      "category": "methodology",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 5590
+    },
+    {
+      "id": "fa4-tcgen05-attention-tmem",
+      "category": "attention-kernels",
+      "projects": [
+        "pocket-engine"
+      ],
+      "chars": 9161
+    },
+    {
+      "id": "dp4a-int8-expert-kernels",
+      "category": "moe",
+      "projects": [
+        "qfnx",
+        "dsx",
+        "other:strata"
+      ],
+      "chars": 10167
+    },
+    {
+      "id": "emulate-reference-precision-without-native-format",
+      "category": "numerics",
+      "projects": [
+        "dsx",
+        "volta",
+        "other:dsx-volta-port-study"
+      ],
+      "chars": 7248
+    },
+    {
+      "id": "batched-unmerged-multi-lora",
+      "category": "serving-system",
+      "projects": [
+        "other:pocketmodel-serving",
+        "pocket-engine",
+        "switchyard",
+        "other:podtrain"
+      ],
+      "chars": 11797
+    },
+    {
+      "id": "fp8-e4m3-kv-cache",
+      "category": "kv-cache",
+      "projects": [
+        "pocket-engine",
+        "other:hyperqwen"
+      ],
+      "chars": 7168
+    },
+    {
+      "id": "dual-gpu-per-token-bubble-scheduling",
+      "category": "multi-gpu",
+      "projects": [
+        "dsx",
+        "q4x"
+      ],
+      "chars": 6976
+    },
+    {
+      "id": "flat-token-budget-continuous-batching",
+      "category": "prefill-batching",
+      "projects": [
+        "switchyard",
+        "pocket-engine"
+      ],
+      "chars": 7382
+    },
+    {
+      "id": "exact-spec-batch-invariant-verify",
+      "category": "speculative",
+      "projects": [
+        "qfnx"
+      ],
+      "chars": 5853
+    },
+    {
+      "id": "dense-projection-sub-q8-quant",
+      "category": "quant-weights",
+      "projects": [
+        "dsx",
+        "volta"
+      ],
+      "chars": 6543
+    },
+    {
+      "id": "force-unroll-keep-arrays-in-registers",
+      "category": "low-level-gpu",
+      "projects": [
+        "sass"
+      ],
+      "chars": 7765
+    },
+    {
+      "id": "producer-epilogue-activation-quant",
+      "category": "launch-fusion",
+      "projects": [
+        "q4x",
+        "pocket-engine",
+        "volta",
+        "dsx",
+        "qfnx"
+      ],
+      "chars": 12661
+    },
+    {
+      "id": "decode-gemv-split-k-sizing",
+      "category": "gemm-gemv",
+      "projects": [
+        "dsx",
+        "volta",
+        "q4x",
+        "sass"
+      ],
+      "chars": 10752
+    }
+  ]
+}
