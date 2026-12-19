@@ -98,20 +98,19 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     """Two-panel hero card: verified GPU speedups across 7 Naive arms + turn-outcome anatomy."""
     arms = {a["id"]: a for a in naive_sb["kernel_arms"]}
     order = [
-        ("naive_flash__A_base_16k", "Flash Bare\n(16k)", C_NAIVE_16K),
-        ("naive_flash__B_cached130k_16k", "Flash+130K\n(16k)", C_NAIVE_CACHE),
-        ("naive_ultrafast__A_base_16k", "Ultrafast\n(1.45k tok/s)", C_NAIVE_UF),
-        ("naive_flash__A_base_32k", "Flash Bare\n(32k)", C_NAIVE_32K),
-        ("naive_hybrid__H_flash_ultrafast_16k", "Hybrid v1\n(16k rescue)", C_NAIVE_HYB),
-        ("naive_hybrid_v2__H2_strict_8k", "Hybrid v2\n(SSE-8k)", C_NAIVE_H2),
-        ("naive_hybrid_v3__H3_swarm_7k", "Hybrid v3*\n(UF Swarm)", C_NAIVE_H3),
+        ("naive_flash__A_base_16k", "Bare Flash\n(16k)", C_NAIVE_16K),
+        ("naive_ultrafast__A_base_16k", "Bare Ultrafast\n(1.45k tok/s)", C_NAIVE_UF),
+        ("naive_flash__A_base_32k", "Bare Flash\n(32k cap)", C_NAIVE_32K),
+        ("naive_hybrid__H_flash_ultrafast_16k", "Step 1\nCutoff Rescue", C_NAIVE_HYB),
+        ("naive_hybrid_v2__H2_strict_8k", "Step 2\nSSE-8k + Coder", C_NAIVE_H2),
+        ("naive_hybrid_v3__H3_swarm_7k", "Step 3*\n+1.3s Repair", C_NAIVE_H3),
     ]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.8, 6.8), gridspec_kw={"width_ratios": [1.34, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.0, 6.5), gridspec_kw={"width_ratios": [1.30, 1.0]})
     fig.subplots_adjust(wspace=0.28, top=0.81, bottom=0.25)
 
     fig.suptitle(
-        "Naive-N0.5-Flash & NaiveRT Ultrafast on Live NVIDIA L4 GPUs (infer-climb v4, 20 Ops x 3 Turns)",
+        "Splitting Thinker and Coder on Naive AI: 1.06x to 1.96x on Live NVIDIA L4 GPUs",
         fontsize=13.8,
         fontweight="bold",
         color=C_INK_TEXT,
@@ -120,8 +119,7 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     fig.text(
         0.5,
         0.895,
-        "Strict 6-gate anti-hack verifier | SSE-8k thinking cap + Ultrafast reaches 1.66x at strict 3-eval parity ($0.15); "
-        "Ultrafast verify-repair swarm* reaches 1.96x ($0.11)",
+        "20 held-out ops (strict v4 anti-hack verifier) | Hang up on Flash at 8k tokens + let 1,448 tok/s Ultrafast code (1.66x, $0.15) and debug (1.96x*, $0.11)",
         ha="center",
         fontsize=9.6,
         color=C_MUTED,
@@ -173,7 +171,7 @@ def make_fig1_hero(naive_sb: dict[str, Any], v4_arms: dict[str, Any]) -> None:
     ax1.set_xticklabels(xtick_labels, fontsize=7.6)
     ax1.set_ylim(0.92, 2.22)
     ax1.set_ylabel("Verified L4 GPU Speedup (geomean, higher is better)")
-    ax1.set_title("A. Verified GPU Speedup Progression Across 7 Naive AI Arms", pad=10)
+    ax1.set_title("A. Step-by-Step Verified GPU Speedup", pad=10)
     ax1.grid(axis="y")
     ax1.legend(loc="upper left", fontsize=8.2)
 
@@ -287,12 +285,11 @@ def make_fig2_pareto_and_cache(naive_sb: dict[str, Any], v4_arms: dict[str, Any]
         ax1.annotate(label, (d["est_cost_usd"], d["gm_no14"]), xytext=(dx, dy), textcoords="offset points", fontsize=8.0, color=col, fontweight="bold")
 
     naive_points = [
-        ("Naive Flash 16k", n_arms["naive_flash__A_base_16k"], C_NAIVE_16K, "o", (-64, -17)),
-        ("Naive Flash +130K", n_arms["naive_flash__B_cached130k_16k"], C_NAIVE_CACHE, "s", (10, -4)),
-        ("Naive Flash 32k", n_arms["naive_flash__A_base_32k"], C_NAIVE_32K, "^", (10, 0)),
-        ("Hybrid v1 (16k)", n_arms["naive_hybrid__H_flash_ultrafast_16k"], C_NAIVE_HYB, "P", (-76, -15)),
-        ("Hybrid v2 (SSE-8k)", n_arms["naive_hybrid_v2__H2_strict_8k"], C_NAIVE_H2, "*", (10, -4)),
-        ("Hybrid v3* (Swarm)", n_arms["naive_hybrid_v3__H3_swarm_7k"], C_NAIVE_H3, "*", (10, 2)),
+        ("Bare Flash 16k", n_arms["naive_flash__A_base_16k"], C_NAIVE_16K, "o", (-64, -17)),
+        ("Bare Flash 32k", n_arms["naive_flash__A_base_32k"], C_NAIVE_32K, "^", (10, 0)),
+        ("Step 1: Rescue", n_arms["naive_hybrid__H_flash_ultrafast_16k"], C_NAIVE_HYB, "P", (-82, -15)),
+        ("Step 2: SSE-8k + Coder", n_arms["naive_hybrid_v2__H2_strict_8k"], C_NAIVE_H2, "*", (10, -4)),
+        ("Step 3*: +1.3s Repair", n_arms["naive_hybrid_v3__H3_swarm_7k"], C_NAIVE_H3, "*", (10, 2)),
     ]
     for label, d, col, mk, (dx, dy) in naive_points:
         sz = 175 if mk == "*" else 80
