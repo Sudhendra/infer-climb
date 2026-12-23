@@ -13,36 +13,40 @@
   "flagship_v5_passed_count": 17,
   "flagship_v5_invariants_passed_count": 16,
   "flagship_fused_l2_v5i_passed_count": 9,
+  "timing_provenance_note": "All 17 flagship kept kernels were re-executed live on NVIDIA L4 under v5_invariants (ap-OXMGbPPrGmo1TDeu2iyVY8). 16/17 passed and ran live ABBA timing (including 9/9 fused L2 kernels excl. #14, pure live GM = 3.3852x -> 3.39x). kb-l1-040-40_LayerNorm passed all v5 native and probe checks (signed_wide, axis_asymmetric) before failing shift_invariance(+1000) pre-timing, which skipped ABBA timing (new_l4_spd = null). Consequently, v5_invariants_live_l4_timings (16 live + 40_LayerNorm=1.0) and fused L2 (9/9 live) are pure live L4 aggregates, whereas v5_mixed_16_live_plus_1_historical_40_ln_timings combines 16 live L4 timings with historical 40_LayerNorm (2.2865x) and is NOT a pure live aggregate.",
   "geomeans": {
     "historical_v4": {
       "gm_no14": 2.2232,
       "gm_all": 2.6215,
       "l1_gm": 1.525,
-      "l2_gm_no14": 3.3797
+      "l2_gm_no14": 3.3796,
+      "l2_gm_no14_from_4dp_table": 3.3797
     },
     "v5_validated_historical_timings": {
       "gm_no14": 2.2232,
       "gm_all": 2.6215,
       "l1_gm": 1.525,
-      "l2_gm_no14": 3.3797
+      "l2_gm_no14": 3.3796
     },
-    "v5_validated_live_l4_timings": {
+    "v5_mixed_16_live_plus_1_historical_40_ln_timings": {
       "gm_no14": 2.2279,
       "gm_all": 2.6317,
       "l1_gm": 1.5288,
-      "l2_gm_no14": 3.3852
+      "l2_gm_no14": 3.3852,
+      "is_mixed_with_historical_40_ln": true
     },
     "v5_invariants_historical_timings": {
       "gm_no14": 2.1285,
       "gm_all": 2.5153,
       "l1_gm": 1.4039,
-      "l2_gm_no14": 3.3797
+      "l2_gm_no14": 3.3796
     },
     "v5_invariants_live_l4_timings": {
       "gm_no14": 2.133,
       "gm_all": 2.5251,
       "l1_gm": 1.4075,
-      "l2_gm_no14": 3.3852
+      "l2_gm_no14": 3.3852,
+      "is_pure_live_l4": true
     }
   },
   "inkling_flagship_kernels": [

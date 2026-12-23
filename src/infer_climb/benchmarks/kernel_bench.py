@@ -1275,6 +1275,9 @@ def main():
         post_ms = (_perf_counter() - t_pt0) * 1000.0
 
     invariants_ms = t_inv_nat_ms + t_inv_probe_ms + t_inv_shift_ms
+    # NOTE: *_gpu_ms records stage wall time minus make_inputs() wall time (post-input-prep wall
+    # time, which includes model build, forward/JIT, fingerprinting, and comparison — NOT
+    # CUDA-event-isolated GPU compute time). Keys are preserved for receipt schema compatibility.
     ex_timing_ms = {
         "native_ms": round(native_ms, 2),
         "native_gpu_ms": round(max(0.0, native_ms - t_nat_gen_ms), 2),

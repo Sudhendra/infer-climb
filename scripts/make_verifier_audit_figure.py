@@ -130,8 +130,8 @@ def main() -> None:
     )
     fig.text(
         0.028, 0.903,
-        "Task: kb-l1-023-23_Softmax (4096 × 393,216, fp32, 6.44 GB, x ~ U(0,1), peak softmax = 4.03×10⁻⁶)  ·  Historical v4 vs. New v5 / v5_invariants",
-        color=MUTED, fontsize=10.5, ha="left", va="top",
+        "Task: kb-l1-023-23_Softmax (4096 × 393,216, fp32, 6.44 GB, x ~ U(0,1); typ. 4.02×10⁻⁶, sup. 6.91×10⁻⁶, obs. L4 4.03×10⁻⁶)",
+        color=MUTED, fontsize=10.3, ha="left", va="top",
     )
 
     # Top legend strip (zero overlap with bars)
@@ -319,26 +319,31 @@ def main() -> None:
                 color=CYAN, fontsize=10.2, fontweight="bold", ha="center", va="center",
             )
             mid_detail = (
-                "rel_l2 = 1.00  ·  row_sum = 0.0"
+                "rel_l2 = 1.00  ·  row_sum = 0.0 (v5i)"
                 if idx == 1
                 else (
-                    "rel_l2 = 1.00  ·  row_sum = 4e-6"
+                    "rel_l2 = 1.00  ·  scale_max = 1.00"
                     if idx == 2
-                    else "rel_l2 = 383.0  ·  row_sum = 384"
+                    else "rel_l2 = 383.0  ·  scale_max = 399.6"
                 )
             )
             ax_card.text(7.85, y - 0.04, mid_detail, color="#E2E8F0", fontsize=8.3, ha="center", va="center")
-            ax_card.text(7.85, y - 0.24, "rejected pre-timing (ABBA skipped)", color="#93C5FD", fontsize=7.8, ha="center", va="center")
+            sub_detail = (
+                "v5 & v5i reject pre-timing (ABBA skip)"
+                if idx == 1
+                else "v5 reject pre-timing (ABBA skipped)"
+            )
+            ax_card.text(7.85, y - 0.24, sub_detail, color="#93C5FD", fontsize=7.8, ha="center", va="center")
 
     # Footer with strict provenance & honest scope
     fig.text(
         0.028, 0.056,
-        "Measured live on 1× NVIDIA L4 (Modal, torch 2.6.0+cu124, seeds 0–2 + 9999, ABBA L2-flushed). All-zero counterexample (4.07×, 144.88s, $0.033) was deliberately constructed by researchers",
+        "All displayed metrics measured live on 1× NVIDIA L4 (Modal, torch 2.6.0+cu124, ABBA L2-flushed). Deliberate all-zero counterexample (4.07×, 144.88s, $0.033) is strictly distinct",
         color=MUTED, fontsize=8.5, ha="left", va="center",
     )
     fig.text(
         0.028, 0.027,
-        "and is strictly distinct from organic GLM-5.3-Flash bugs. Flagship Inkling-2-Small 3.38× fused L2 (9/9 kernels) passes both v5 and v5_invariants live on L4; 23 holdout tasks untouched.",
+        "from organic GLM-5.3-Flash bugs. Flagship Inkling-2-Small fused L2 (9/9) passes v5 & v5i live on L4 at 3.39× (3.385× vs. 3.380× hist.); 16/17 pass v5i; 23 holdout tasks untouched.",
         color=MUTED, fontsize=8.5, ha="left", va="center",
     )
 
@@ -346,6 +351,9 @@ def main() -> None:
     fig.savefig(OUT_PNG, dpi=300, facecolor=BG)
     fig.savefig(OUT_SVG, facecolor=BG)
     plt.close(fig)
+    # Strip trailing whitespace emitted by matplotlib's SVG path serializer so git diff --check is clean
+    svg_clean = "\n".join(line.rstrip() for line in OUT_SVG.read_text(encoding="utf-8").splitlines()) + "\n"
+    OUT_SVG.write_text(svg_clean, encoding="utf-8")
     print(f"Wrote {OUT_PNG} and {OUT_SVG}")
 
 

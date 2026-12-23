@@ -532,14 +532,18 @@ def test_v4_template_preserved_and_v5_version_selectable() -> None:
 
 
 def test_softmax_v4_analytic_bound_matches_preserved_l4_evidence() -> None:
-    """Verify the closed-form U(0,1) softmax peak matches our live Modal L4 measurement (~4.03e-6)."""
+    """Verify supremum e/(N-1+e) and typical i.i.d. U(0,1) estimate e/((e-1)N) against L4 evidence."""
     evidence = json.loads(SOFTMAX_AUDIT_JSON.read_text(encoding="utf-8"))
     n_cols = evidence["task"]["shape"][1]
     assert n_cols == 393216
 
-    analytic_peak = math.e / ((math.e - 1.0) * n_cols)
+    analytic_supremum = math.e / (n_cols - 1.0 + math.e)
+    analytic_typical = math.e / ((math.e - 1.0) * n_cols)
     measured_max_abs = evidence["deliberate_all_zero_counterexample"]["verdict"]["exactness"]["max_abs_err"]
-    assert abs(measured_max_abs - analytic_peak) / analytic_peak < 0.005
+    assert 6.90e-6 < analytic_supremum < 6.92e-6
+    assert 4.02e-6 < analytic_typical < 4.03e-6
+    assert analytic_typical < measured_max_abs < analytic_supremum < 1e-2
+    assert abs(measured_max_abs - analytic_typical) / analytic_typical < 0.005
 
     verdict = evidence["deliberate_all_zero_counterexample"]["verdict"]
     assert verdict["kept"] is True

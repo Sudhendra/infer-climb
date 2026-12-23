@@ -75,9 +75,16 @@ def run_cpu_demo() -> None:
         ce = np.exp(ch - cm)
         cand_block_local[:, start : start + 1024] = ce / np.sum(ce, axis=1, keepdims=True)
 
+    # For x ~ i.i.d. Uniform(0, 1) with N = 393,216:
+    # - Theoretical supremum over [0, 1)^N: e / (N - 1 + e) ≈ 6.9129e-6
+    # - Typical large-N i.i.d. uniform estimate: e / ((e - 1) * N) ≈ 4.0232e-6
+    # - Negating x gives -x = (1 - x) - 1; by U(0,1) reflection symmetry (1 - x =_d x)
+    #   combined with softmax shift invariance (softmax(u - 1) = softmax(u)),
+    #   softmax(-x) has the exact same distribution as softmax(x).
     summary = {
         "mode": "cpu_numpy_4x393216",
-        "analytic_peak_e_over_e_minus_1_N": math.e / ((math.e - 1.0) * n_cols),
+        "analytic_supremum_e_over_N_minus_1_plus_e": math.e / (n_cols - 1.0 + math.e),
+        "analytic_typical_iid_uniform_e_over_e_minus_1_N": math.e / ((math.e - 1.0) * n_cols),
         "deliberate_zeros_pos_x": _v4_metrics(ref_pos, cand_zero),
         "deliberate_zeros_neg_x": _v4_metrics(ref_neg, cand_zero),
         "real_glm_double_divided_pos_x": _v4_metrics(ref_pos, cand_double_div),
