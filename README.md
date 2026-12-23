@@ -54,7 +54,7 @@ Full documentation:
 - [`docs/verifier_v4_softmax_finding.md`](docs/verifier_v4_softmax_finding.md) — Mathematical proof (supremum vs. typical i.i.d. vs. L4 max), live L4 evidence, and 3-way provenance separation
 - [`docs/verifier_v5_design.md`](docs/verifier_v5_design.md) — `v5` / `v5_invariants` design decisions, tolerances, timing-instrumentation scope, VRAM safety, and live L4 validation
 - [`docs/pilot20_verifier_audit.md`](docs/pilot20_verifier_audit.md) — Complete 20-task pilot blind-spot table, live vs. static audit coverage, and historical claim verification
-- [`docs/microgrant_verifier_baseline.md`](docs/microgrant_verifier_baseline.md) — Prior-work gap analysis (`KernelGuard`, `KernelBench-Verified`, `Volta`/`Tatva`) and `$250` verifier-benchmarking baseline
+- [`docs/microgrant_verifier_baseline.md`](docs/microgrant_verifier_baseline.md) — Prior-work gap analysis (`KernelBench-M`, `KernelGuard`, `KernelBench-Verified`, `Volta`/`Tatva`) and `$250` paired-search early-vs-late verification study baseline
 
 ---
 
