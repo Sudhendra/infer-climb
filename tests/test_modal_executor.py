@@ -121,11 +121,39 @@ class Tensor:
     def abs(self):
         return Tensor(np.abs(self._arr))
 
-    def sum(self):
-        return Tensor(np.array(float(self._arr.sum()), dtype=np.float32))
+    def sum(self, dim=None, dtype=None):
+        if dim is None:
+            return Tensor(np.array(float(self._arr.sum(dtype=np.float64)), dtype=np.float32))
+        return Tensor(self._arr.sum(axis=dim, dtype=np.float64).astype(np.float32))
+
+    def min(self):
+        return Tensor(np.array(float(self._arr.min()), dtype=np.float32))
 
     def max(self):
         return Tensor(np.array(float(self._arr.max()), dtype=np.float32))
+
+    def clone(self):
+        return Tensor(self._arr.copy(), version=self._version)
+
+    def mul_(self, val):
+        self._arr *= val
+        self._version += 1
+        return self
+
+    def sub_(self, val):
+        self._arr -= val
+        self._version += 1
+        return self
+
+    def add_(self, val):
+        self._arr += val
+        self._version += 1
+        return self
+
+    def clamp_(self, lo, hi):
+        np.clip(self._arr, lo, hi, out=self._arr)
+        self._version += 1
+        return self
 
     def item(self):
         return float(self._arr.reshape(-1)[0])
@@ -149,6 +177,10 @@ class Tensor:
         return self
 
     def __getitem__(self, idx):
+        if isinstance(idx, tuple):
+            idx = tuple(i._arr if isinstance(i, Tensor) else i for i in idx)
+        elif isinstance(idx, Tensor):
+            idx = idx._arr
         val = self._arr[idx]
         if np.ndim(val) == 0:
             return Tensor(np.array([val], dtype=self._arr.dtype))
@@ -165,9 +197,40 @@ class Tensor:
     def __radd__(self, other):
         return self.__add__(other)
 
+    def __mul__(self, other):
+        o = other._arr if isinstance(other, Tensor) else other
+        return Tensor(self._arr * o)
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __mod__(self, other):
+        o = other._arr if isinstance(other, Tensor) else other
+        return Tensor(self._arr % o)
+
     def __truediv__(self, other):
         o = other._arr if isinstance(other, Tensor) else other
         return Tensor(self._arr / o)
+
+    def __setitem__(self, idx, val):
+        if isinstance(idx, tuple):
+            idx = tuple(i._arr if isinstance(i, Tensor) else i for i in idx)
+        elif isinstance(idx, Tensor):
+            idx = idx._arr
+        v = val._arr if isinstance(val, Tensor) else val
+        self._arr[idx] = v
+        self._version += 1
+
+
+float64 = np.float64
+
+
+def arange(n, device=None):
+    return Tensor(np.arange(n, dtype=np.int64))
+
+
+def sort(x):
+    return SimpleNamespace(values=Tensor(np.sort(x._arr)))
 
 
 def manual_seed(seed):

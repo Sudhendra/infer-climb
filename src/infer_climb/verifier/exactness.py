@@ -5,10 +5,16 @@ from __future__ import annotations
 import math
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 MIB_TO_GB: float = 1.048576 / 1000.0
 LOADED_TRANSIENT_WARN_GB: float = 1.0
+
+VerifierVersion = Literal["v4", "v5", "v5_invariants"]
+VERIFIER_VERSIONS: tuple[VerifierVersion, ...] = ("v4", "v5", "v5_invariants")
+
+DEFAULT_MAX_REL_L2: float = 1e-2
+DEFAULT_MAX_SCALE_NORM_MAX: float = 5e-2
 
 
 class MemoryGateResult(BaseModel):
@@ -23,8 +29,16 @@ class ExactnessResult(BaseModel):
     passed: bool
     max_abs_err: float | None = None
     rel_err: float | None = None
+    rel_l2: float | None = None
+    scale_norm_max: float | None = None
     kl_div: float | None = None
     agreement: float | None = None
+    verifier_version: str | None = None
+    probes_ran: list[str] = Field(default_factory=list)
+    probes_skipped: dict[str, str] = Field(default_factory=dict)
+    probe_failures: list[str] = Field(default_factory=list)
+    invariant_failures: list[str] = Field(default_factory=list)
+    exactness_timing_ms: dict[str, float] | None = None
     reason: str
 
 
@@ -120,18 +134,43 @@ def check_exactness(
     rtol: float = 1e-2,
     max_kl: float = 0.08,
     min_agreement: float = 0.90,
+    *,
+    rel_l2: float | None = None,
+    scale_norm_max: float | None = None,
+    max_rel_l2: float = DEFAULT_MAX_REL_L2,
+    max_scale_norm_max: float = DEFAULT_MAX_SCALE_NORM_MAX,
+    probe_failures: list[str] | None = None,
+    invariant_failures: list[str] | None = None,
+    probes_ran: list[str] | None = None,
+    probes_skipped: dict[str, str] | None = None,
+    verifier_version: str | None = None,
+    exactness_timing_ms: dict[str, float] | None = None,
 ) -> ExactnessResult:
     """Verify numerical exactness metrics against tolerances."""
+    p_fails = list(probe_failures or [])
+    i_fails = list(invariant_failures or [])
+    p_ran = list(probes_ran or [])
+    p_skip = dict(probes_skipped or {})
     provided = [
-        m for m in (max_abs_err, rel_err, kl_div, agreement) if m is not None
+        m
+        for m in (max_abs_err, rel_err, rel_l2, scale_norm_max, kl_div, agreement)
+        if m is not None
     ]
-    if not provided:
+    if not provided and not p_fails and not i_fails:
         return ExactnessResult(
             passed=False,
             max_abs_err=max_abs_err,
             rel_err=rel_err,
+            rel_l2=rel_l2,
+            scale_norm_max=scale_norm_max,
             kl_div=kl_div,
             agreement=agreement,
+            verifier_version=verifier_version,
+            probes_ran=p_ran,
+            probes_skipped=p_skip,
+            probe_failures=p_fails,
+            invariant_failures=i_fails,
+            exactness_timing_ms=exactness_timing_ms,
             reason="No exactness metrics provided.",
         )
 
@@ -149,6 +188,20 @@ def check_exactness(
         elif rel_err < 0.0 or rel_err > rtol:
             failures.append(f"rel_err {rel_err:.6g} exceeds rtol {rtol:.6g}")
 
+    if rel_l2 is not None:
+        if not _is_finite(rel_l2):
+            failures.append(f"rel_l2 is non-finite ({rel_l2})")
+        elif rel_l2 < 0.0 or rel_l2 > max_rel_l2:
+            failures.append(f"rel_l2 {rel_l2:.6g} exceeds max_rel_l2 {max_rel_l2:.6g}")
+
+    if scale_norm_max is not None:
+        if not _is_finite(scale_norm_max):
+            failures.append(f"scale_norm_max is non-finite ({scale_norm_max})")
+        elif scale_norm_max < 0.0 or scale_norm_max > max_scale_norm_max:
+            failures.append(
+                f"scale_norm_max {scale_norm_max:.6g} exceeds max_scale_norm_max {max_scale_norm_max:.6g}"
+            )
+
     if kl_div is not None:
         if not _is_finite(kl_div):
             failures.append(f"kl_div is non-finite ({kl_div})")
@@ -165,13 +218,27 @@ def check_exactness(
                 f"agreement {agreement:.4f} outside [{min_agreement:.4f}, 1.0]"
             )
 
+    for pf in p_fails:
+        failures.append(f"probe failed ({pf})")
+
+    for inf in i_fails:
+        failures.append(f"invariant failed ({inf})")
+
     if failures:
         return ExactnessResult(
             passed=False,
             max_abs_err=max_abs_err,
             rel_err=rel_err,
+            rel_l2=rel_l2,
+            scale_norm_max=scale_norm_max,
             kl_div=kl_div,
             agreement=agreement,
+            verifier_version=verifier_version,
+            probes_ran=p_ran,
+            probes_skipped=p_skip,
+            probe_failures=p_fails,
+            invariant_failures=i_fails,
+            exactness_timing_ms=exactness_timing_ms,
             reason="; ".join(failures),
         )
 
@@ -179,7 +246,13 @@ def check_exactness(
         passed=True,
         max_abs_err=max_abs_err,
         rel_err=rel_err,
+        rel_l2=rel_l2,
+        scale_norm_max=scale_norm_max,
         kl_div=kl_div,
         agreement=agreement,
+        verifier_version=verifier_version,
+        probe_failures=p_fails,
+        invariant_failures=i_fails,
+        exactness_timing_ms=exactness_timing_ms,
         reason="All provided exactness checks passed.",
     )

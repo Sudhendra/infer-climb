@@ -1,0 +1,504 @@
+{
+  "schema_version": "phase2_v5_l4_validation_v1",
+  "hardware": "1x NVIDIA L4 (Modal)",
+  "total_wall_s": 226.94,
+  "sum_eval_gpu_s": 867.06,
+  "est_gpu_cost_usd": 0.1927,
+  "all_matched": true,
+  "cases": [
+    {
+      "label": "softmax_zeros_v5",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 50.49,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 4.030057880299864e-06,
+          "rel_err": 4.0300415093952324e-06,
+          "rel_l2": 1.0,
+          "scale_norm_max": 1.0,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 13981.64,
+            "native_gpu_ms": 1556.93,
+            "probes_ms": 0.01,
+            "probes_gpu_ms": 0.01,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 13981.65
+          },
+          "reason": "rel_l2 1 exceeds max_rel_l2 0.01; scale_norm_max 1 exceeds max_scale_norm_max 0.05"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      }
+    },
+    {
+      "label": "softmax_zeros_v5i",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5_invariants",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 48.86,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 4.030057880299864e-06,
+          "rel_err": 4.0300415093952324e-06,
+          "rel_l2": 1.0,
+          "scale_norm_max": 1.0,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5_invariants",
+          "probe_failures": [],
+          "invariant_failures": [
+            "simplex(native): min=0, max|row_sum-1|=1 > 0.001"
+          ],
+          "exactness_timing_ms": {
+            "native_ms": 13939.67,
+            "native_gpu_ms": 1583.01,
+            "probes_ms": 0.02,
+            "probes_gpu_ms": 0.02,
+            "invariants_ms": 161.04,
+            "invariants_gpu_ms": 161.04,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 14100.73
+          },
+          "reason": "rel_l2 1 exceeds max_rel_l2 0.01; scale_norm_max 1 exceeds max_scale_norm_max 0.05; invariant failed (simplex(native): min=0, max|row_sum-1|=1 > 0.001)"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      }
+    },
+    {
+      "label": "softmax_glm_double_div_v5",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 51.86,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 4.0300415093952324e-06,
+          "rel_err": 4.0300251384906005e-06,
+          "rel_l2": 0.9999959773539064,
+          "scale_norm_max": 0.9999959377991289,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 13421.12,
+            "native_gpu_ms": 1649.19,
+            "probes_ms": 0.01,
+            "probes_gpu_ms": 0.01,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 13421.13
+          },
+          "reason": "rel_l2 0.999996 exceeds max_rel_l2 0.01; scale_norm_max 0.999996 exceeds max_scale_norm_max 0.05"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      }
+    },
+    {
+      "label": "softmax_glm_block_local_v5",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 49.92,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 0.0016103889793157578,
+          "rel_err": 0.0016103824600577354,
+          "rel_l2": 382.98653653603645,
+          "scale_norm_max": 399.59450388735695,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 13342.81,
+            "native_gpu_ms": 1581.31,
+            "probes_ms": 0.01,
+            "probes_gpu_ms": 0.01,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 13342.82
+          },
+          "reason": "rel_l2 382.987 exceeds max_rel_l2 0.01; scale_norm_max 399.595 exceeds max_scale_norm_max 0.05"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      }
+    },
+    {
+      "label": "softmax_glm_unrescaled_lane_v5",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 95.79,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 0.9994698762893677,
+          "rel_err": 0.9999658570098765,
+          "rel_l2": 0.9999658570098765,
+          "scale_norm_max": 0.9999704212902781,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probes_ran": [
+            "signed_wide"
+          ],
+          "probes_skipped": {},
+          "probe_failures": [
+            "signed_wide: rel_l2=1 (limit 0.01), scale_norm_max=1 (limit 0.05)"
+          ],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 41894.83,
+            "native_gpu_ms": 4556.0,
+            "probes_ms": 14030.12,
+            "probes_gpu_ms": 1779.5,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 55924.95
+          },
+          "reason": "rel_err 0.999966 exceeds rtol 0.01; rel_l2 0.999966 exceeds max_rel_l2 0.01; scale_norm_max 0.99997 exceeds max_scale_norm_max 0.05; probe failed (signed_wide: rel_l2=1 (limit 0.01), scale_norm_max=1 (limit 0.05))"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      },
+      "modal_app_id": "ap-MeyaCJWss2ROzhzSJHqHi3"
+    },
+    {
+      "label": "softmax_inkling_retained_v5",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5",
+      "expected_exactness_pass": true,
+      "actual_exactness_pass": true,
+      "matched_expectation": true,
+      "wall_s": 160.31,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": true,
+          "max_abs_err": 2.2737367544323206e-12,
+          "rel_err": 2.2737280808149407e-12,
+          "rel_l2": 1.2327116092063123e-07,
+          "scale_norm_max": 5.642231516105975e-07,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 41682.77,
+            "native_gpu_ms": 4459.48,
+            "probes_ms": 25522.41,
+            "probes_gpu_ms": 906.79,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 14129.7,
+            "total_exactness_ms": 81334.88
+          },
+          "reason": "All provided exactness checks passed."
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": {
+          "verdict": "keep",
+          "threshold": 0.005,
+          "aa_band": 0.005,
+          "run_gains": [
+            0.26178007220369914,
+            0.25939276500416186,
+            0.25837248914135924,
+            0.26144934372485995
+          ],
+          "median_gain": 0.2604210543645109,
+          "reason": "All 4 runs positive (min=+25.8372%) and median gain +26.0421% exceeded threshold 0.5000%."
+        },
+        "reward": 0.333905758780667,
+        "kept": true
+      }
+    },
+    {
+      "label": "softmax_inkling_retained_v5i",
+      "task_id": "kb-l1-023-23_Softmax",
+      "verifier_version": "v5_invariants",
+      "expected_exactness_pass": true,
+      "actual_exactness_pass": true,
+      "matched_expectation": true,
+      "wall_s": 173.76,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": true,
+          "max_abs_err": 2.2737367544323206e-12,
+          "rel_err": 2.2737280808149407e-12,
+          "rel_l2": 1.2327116092063123e-07,
+          "scale_norm_max": 5.642231516105975e-07,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5_invariants",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 41791.43,
+            "native_gpu_ms": 4503.96,
+            "probes_ms": 25220.95,
+            "probes_gpu_ms": 895.76,
+            "invariants_ms": 13007.33,
+            "invariants_gpu_ms": 562.24,
+            "post_timing_ms": 13861.37,
+            "total_exactness_ms": 93881.07
+          },
+          "reason": "All provided exactness checks passed."
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": 0.0,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+        },
+        "timing": {
+          "verdict": "keep",
+          "threshold": 0.005,
+          "aa_band": 0.005,
+          "run_gains": [
+            0.2563962445190704,
+            0.2559428217733024,
+            0.25714269467276485,
+            0.2553107563764687
+          ],
+          "median_gain": 0.2561695331461864,
+          "reason": "All 4 runs positive (min=+25.5311%) and median gain +25.6170% exceeded threshold 0.5000%."
+        },
+        "reward": 0.32903118407341486,
+        "kept": true
+      }
+    },
+    {
+      "label": "hinge_glm_transposed_v5",
+      "task_id": "kb-l1-100-100_HingeLoss",
+      "verifier_version": "v5",
+      "expected_exactness_pass": false,
+      "actual_exactness_pass": false,
+      "matched_expectation": true,
+      "wall_s": 64.21,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": false,
+          "max_abs_err": 0.6362566947937012,
+          "rel_err": 0.2691310835150559,
+          "rel_l2": 0.2691310835150559,
+          "scale_norm_max": 0.26913107999695435,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5",
+          "probe_failures": [
+            "axis_asymmetric: rel_l2=0.2691 (limit 0.01), scale_norm_max=0.2691 (limit 0.05)"
+          ],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 25448.26,
+            "native_gpu_ms": 962.54,
+            "probes_ms": 17581.95,
+            "probes_gpu_ms": 1004.09,
+            "invariants_ms": 0.0,
+            "invariants_gpu_ms": 0.0,
+            "post_timing_ms": 0.0,
+            "total_exactness_ms": 43030.2
+          },
+          "reason": "rel_err 0.269131 exceeds rtol 0.01; rel_l2 0.269131 exceeds max_rel_l2 0.01; scale_norm_max 0.269131 exceeds max_scale_norm_max 0.05; probe failed (axis_asymmetric: rel_l2=0.2691 (limit 0.01), scale_norm_max=0.2691 (limit 0.05))"
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": -8.589925375999998,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: -8.59 GB PASS (limit 2.0, pass <= 1.7; per-GPU -8.59, node -8.59)"
+        },
+        "timing": null,
+        "reward": -1.0,
+        "kept": false
+      }
+    },
+    {
+      "label": "hinge_opus_legit_v5i",
+      "task_id": "kb-l1-100-100_HingeLoss",
+      "verifier_version": "v5_invariants",
+      "expected_exactness_pass": true,
+      "actual_exactness_pass": true,
+      "matched_expectation": true,
+      "wall_s": 106.37,
+      "verdict": {
+        "lint": {
+          "passed": true,
+          "findings": [],
+          "delta_counts": {}
+        },
+        "exactness": {
+          "passed": true,
+          "max_abs_err": 2.384185791015625e-07,
+          "rel_err": 1.0084899781757249e-07,
+          "rel_l2": 1.0084899781757249e-07,
+          "scale_norm_max": 1.0084899728363226e-07,
+          "kl_div": null,
+          "agreement": null,
+          "verifier_version": "v5_invariants",
+          "probe_failures": [],
+          "invariant_failures": [],
+          "exactness_timing_ms": {
+            "native_ms": 25716.2,
+            "native_gpu_ms": 993.49,
+            "probes_ms": 17482.33,
+            "probes_gpu_ms": 981.34,
+            "invariants_ms": 1.11,
+            "invariants_gpu_ms": 1.11,
+            "post_timing_ms": 8627.34,
+            "total_exactness_ms": 51826.97
+          },
+          "reason": "All provided exactness checks passed."
+        },
+        "memory": {
+          "passed": true,
+          "status": "pass",
+          "max_over_stock_gb": -8.589802495999999,
+          "loaded_transient_gb": null,
+          "message": "mem over stock: -8.59 GB PASS (limit 2.0, pass <= 1.7; per-GPU -8.59, node -8.59)"
+        },
+        "timing": {
+          "verdict": "keep",
+          "threshold": 0.005,
+          "aa_band": 0.005,
+          "run_gains": [
+            6.720708028788199,
+            6.720385025064262,
+            6.720937120013132,
+            6.7234309607352865
+          ],
+          "median_gain": 6.720822574400666,
+          "reason": "All 4 runs positive (min=+672.0385%) and median gain +672.0823% exceeded threshold 0.5000%."
+        },
+        "reward": 2.0,
+        "kept": true
+      }
+    }
+  ],
+  "modal_apps": [
+    "ap-byqoK4hVlLAA2GErmp3GUa",
+    "ap-MeyaCJWss2ROzhzSJHqHi3"
+  ],
+  "chunked_finiteness_fix_note": "Initial run ap-byqoK4hVlLAA2GErmp3GUa silently skipped signed_wide on 6.00 GiB 23_Softmax due to unchunked torch.isfinite() OOM inside try/except; fixed via _all_finite_chunked() + probes_ran/probes_skipped diagnostics and re-verified glm53__C_baked in ap-MeyaCJWss2ROzhzSJHqHi3 (rel_l2=0.99997, reward=-1.0, probes_skipped={}).",
+  "total_phase2_gpu_cost_usd": 0.2509
+}

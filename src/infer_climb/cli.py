@@ -337,7 +337,11 @@ def _make_executor(
 
 
 def _make_adapter(
-    suite: str, data: Optional[Path], executor: Any = None, hardware: Optional[str] = None
+    suite: str,
+    data: Optional[Path],
+    executor: Any = None,
+    hardware: Optional[str] = None,
+    verifier_version: str = "v5",
 ) -> BenchmarkAdapter:
     if suite == "mock":
         return MockBenchmarkAdapter()
@@ -359,7 +363,12 @@ def _make_adapter(
             source = {"jsonl_path": data}
         else:
             source = {"problems_dir": data}
-        return KernelBenchAdapter(executor=executor, hardware=hardware or "1x H100", **source)
+        return KernelBenchAdapter(
+            executor=executor,
+            hardware=hardware or "1x H100",
+            verifier_version=verifier_version,  # type: ignore[arg-type]
+            **source,
+        )
     raise typer.BadParameter("must be mock, iso_bench or kernel_bench", param_hint="--suite")
 
 
@@ -434,6 +443,9 @@ def run(
     cached_context: Optional[Path] = typer.Option(
         None, exists=True, dir_okay=False, help="Static long-context handbook appended to the system prompt for prefix caching."
     ),
+    verifier_version: str = typer.Option(
+        "v5", help="Kernel verifier version: v4 (historical baseline) | v5 (scale-aware + probes) | v5_invariants."
+    ),
 ) -> None:
     """Run multi-turn hill-climbing episodes and append trajectories to --out."""
     _check_arm(arm)
@@ -441,7 +453,7 @@ def run(
     if calibrate_aa and suite != "kernel_bench":
         raise typer.BadParameter("A/A calibration needs a GPU suite (kernel_bench)", param_hint="--calibrate-aa")
     ex = _make_executor(executor, gpu, harness_timeout, use_deployed=deployed) if suite == "kernel_bench" else None
-    adapter = _make_adapter(suite, data, ex, _hardware_label(executor, gpu))
+    adapter = _make_adapter(suite, data, ex, _hardware_label(executor, gpu), verifier_version=verifier_version)
     tasks = _select_tasks(adapter, task_id, limit)
     if resume and out.exists():
         done_counts: Counter[str] = Counter()

@@ -86,7 +86,7 @@ def run_cpu_demo() -> None:
     print(json.dumps(summary, indent=2))
 
 
-def run_modal_repro(gpu: str) -> None:
+def run_modal_repro(gpu: str, verifier_version: str = "v4") -> None:
     from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter
     from infer_climb.executors.modal_runner import ModalKernelExecutor
 
@@ -99,6 +99,7 @@ def run_modal_repro(gpu: str) -> None:
             seeds=(0, 1, 2),
             keep_min=0.005,
             hardware=f"1x NVIDIA {gpu} (Modal)",
+            verifier_version=verifier_version,  # type: ignore[arg-type]
         )
         task = next(t for t in adapter.list_tasks() if t.task_id == TASK_ID)
         t_eval = time.monotonic()
@@ -109,6 +110,7 @@ def run_modal_repro(gpu: str) -> None:
         json.dumps(
             {
                 "mode": "modal_live",
+                "verifier_version": verifier_version,
                 "gpu": gpu,
                 "task_id": task.task_id,
                 "eval_wall_s": round(eval_s, 2),
@@ -125,11 +127,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=("cpu", "modal"), default="cpu")
     ap.add_argument("--gpu", default="L4")
+    ap.add_argument("--verifier", choices=("v4", "v5", "v5_invariants"), default="v4")
     args = ap.parse_args()
     if args.mode == "cpu":
         run_cpu_demo()
     else:
-        run_modal_repro(args.gpu)
+        run_modal_repro(args.gpu, verifier_version=args.verifier)
 
 
 if __name__ == "__main__":
