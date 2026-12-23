@@ -5,42 +5,85 @@
 [![HF Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-infer--climb--sft--v1-FFD21E?style=flat)](https://huggingface.co/datasets/Sudhendra/infer-climb-sft-v1)
 [![License](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-`infer-climb` is an anti-hacked GPU kernel verifier, leak-free SFT data pipeline, and live-GPU RL trainer for CUDA/Triton kernel and LLM serving optimization. Across 4 models and 34 verified runs on held-out NVIDIA L4 kernels and unseen Hopper systems cases, our final `v4` two-stage SFT + GSPO RL adapter on a 17B-active open MoE (`Inkling-2-Small`, `infer-climb-inkling2s-v4-ceiling`) reaches **`2.22×`** overall (`2.62×` all 20), **`3.38×`** on fused multi-op kernels, **`93.3% ± 0.0%`** Hopper triage (`100%` agreement, `0` cutoffs), and only **`3/60`** invalid turns at **`$0.13`/run** under our strict `v4` anti-hack verifier and exact `16k` token parity — **beating cold `Claude Opus 5.5` (`2.84×`, `23×` cost) and cold `Gemini 4 Neon` (`2.70×`, `58×` cost) on fused kernels while using fewer tokens than cold `Opus 5.5` (`180k` vs `219k`)**.
+`infer-climb` is an anti-hacked GPU kernel verifier (`v4` preserved baseline + `v5` / `v5_invariants`), leak-free SFT data pipeline, and live-GPU RL trainer for CUDA/Triton kernel and LLM serving optimization. Across 4 models and 34 historical runs on 20 KernelBench pilot tasks (NVIDIA L4) and 30 unseen Hopper triage cases, our flagship `v4` two-stage SFT + GSPO RL adapter on a 17B-active open MoE (`Inkling-2-Small`, `infer-climb-inkling2s-v4-ceiling`) reaches **`3.38×`** on fused multi-op kernels (**`9/9` live-validated on NVIDIA L4 under both `v5` and `v5_invariants`**), **`2.22×`** overall 19-op under `v4`/`v5` (**`17/17` live-validated under `v5`**, **`2.13×` (`16/17`) under `v5_invariants`** due to a `40_LayerNorm` shift-cancellation finding documented below), **`93.3% ± 0.0%`** Hopper triage (`100%` agreement, `0` cutoffs), and `3/60` invalid turns at **`$0.13`/run** — beating cold `Claude Opus 5.5` (`2.84×`, `23×` cost) and cold `Gemini 4 Neon` (`2.70×`, `58×` cost) on fused kernels.
 
 ![RL-trained open models crush cold frontier on fused GPU kernels at 22-82x lower cost](assets/plots/hero_x_card.png)
 
-## Results at a glance
+---
 
-All runs share the same 20 held-out KernelBench tasks (`10` single-op + `10` fused multi-op, `3` turns/task on Modal 1× NVIDIA L4), dead-end ledger, and paired GPU verifier. Costs normalize pilot tokens to published per-1M rates (`GLM-5.3-Flash` `$0.15/$0.50`, `Inkling-2-Small` `$0.30/$1.00`, `Claude Opus 5.5` `$4/$20`, `Gemini 4 Neon` `$3/$15`); exact 4-decimal metrics for all 34 verified runs (including Point-2 fixed-traceback and `8k`/`16k` ablations) are in [`results/scoreboard_v4_complete.json`](results/scoreboard_v4_complete.json).
+## Verifier Self-Audit & Upgrade (`v4` → `v5` / `v5_invariants`)
 
-| Model | Method | Overall (19 ops) | All 20 | Single-Op (10) | Fused Ops (9) | ≥2× / ≥3× | Tokens | API Cost | Cutoffs | Triage Acc (30×3) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`Inkling-2-Small`** | **`+RL (GSPO v4, 16k, bare)` (champion)** | **2.22×** | **2.62×** | 1.52× | **3.38×** | **13 / 8** | **180k** | **$0.13** | **0** | **93.3% (0)** |
-| `Inkling-2-Small` | +RL (GSPO v4, 16k, +Prompt & KB) | 2.14× | 2.29× | **1.64×** | 2.87× | 14 / 5 | 231k | $0.16 | 1 | — |
-| `Inkling-2-Small` | +RL (GSPO v2, 12st, bare) | 2.06× | 2.26× | 1.48× | 2.97× | 13 / 7 | 183k | $0.13 | **0** | 86.7% (0) |
-| `Inkling-2-Small` | +RL (CISPO v1, 16st) | 1.94× | 1.88× | 1.52× | 2.55× | 10 / 5 | 224k | $0.17 | **0** | 90.0% (0) |
-| `Inkling-2-Small` | +RL (DAPO v2, 12st) | 1.87× | 1.82× | 1.42× | 2.54× | 10 / 2 | 194k | $0.14 | **0** | 90.0% (0) |
-| `Inkling-2-Small` | +SFT | 1.65× | 1.61× | 1.45× | 1.91× | 7 / 3 | 240k | $0.19 | 2 | 86.7% (0) |
-| `Inkling-2-Small` | Base / +Prompt & KB | 1.32× / 1.37× | 1.48× / 1.53× | 1.55× / 1.51× | 1.10× / 1.23× | 4/2 · 5/2 | 222k / 332k | $0.18 / $0.25 | 0 / 0 | 86.7% (5) / 80.0% (12) |
-| `GLM-5.3-Flash` | +RL (CISPO v1, bare) | 1.81× | 1.76× | 1.26× | **2.71×** | **10 / 6** | 229k | $0.09 | **0** | 90.0% (0) |
-| `GLM-5.3-Flash` | +RL (GSPO-6, bare / +Prompt & KB) | 1.58× / **1.82×** | 1.72× / **1.97×** | **2.00×** / 1.85× | 1.21× / 1.79× | 8/3 · 9/4 | 224k / 246k | $0.09 / $0.09 | 0 / 1 | 90.0% (0) |
-| `GLM-5.3-Flash` | +ReST-EM v3 (mixed SFT, bare / +KB) | 1.75× / 1.75× | 1.90× / 1.70× | 1.86× / 1.41× | 1.63× / 2.23× | 9/2 · 10/3 | 188k / 209k | $0.07 / $0.07 | 4 / 4 | 90.0% (0) |
-| `GLM-5.3-Flash` | +RL (GSPO v3 +Replay, bare / +KB) | 1.61× / 1.63× | 1.57× / 1.59× | 1.38× / 1.45× | 1.91× / 1.84× | 8 / 2 | **157k** / 164k | **$0.05** / $0.05 | 1 / **0** | **93.3% (0)** |
-| `GLM-5.3-Flash` | +SFT | 1.74× | 1.69× | 1.63× | 1.86× | 8 / 2 | 233k | $0.09 | 1 | 86.7% (0) |
-| `GLM-5.3-Flash` | Base / +Prompt & KB | 1.43× / 1.48× | 1.75× / 1.65× | 1.60× / 1.55× | 1.26× / 1.40× | 5/3 · 6/4 | 246k / 461k | $0.10 / $0.20 | 0 / 2 | 93.3% (1) / 83.3% (11) |
-| `Claude Opus 5.5` | Base (original / fixed-tb) | 2.38× / 2.38× | 2.59× / 2.54× | 2.02× / **2.17×** | 2.84× / 2.64× | 13/9 · 14/8 | 219k / 215k | $2.89 / $2.78 | **0** / **0** | **93.3% (0)** |
-| `Claude Opus 5.5` | +Prompt & KB | 2.67× | 2.89× | 1.95× | 3.79× | 15 / 11 | 300k | $3.87 | **0** | **93.3% (0)** |
-| `Gemini 4 Neon` | Base | 2.26× | 2.47× | 1.93× | 2.70× | 13 / 9 | 561k | $7.37 | 3 | **93.3% (0)** |
-| `Gemini 4 Neon` | +Prompt & KB | **2.93×** | **3.16×** | 1.98× | **4.54×** | **15 / 13** | 715k | $8.96 | 1 | **93.3% (0)** |
+Before publishing `infer-climb`, we audited our own `v4` verifier (`atol = rtol = 1e-2`, commit `3f61162`) and discovered a fundamental numerical blind spot shared by standard `torch.allclose`-style kernel benchmarks:
 
-- **Why 19 ops (outlier note):** Task `#14` (`sum(x @ W.T / 2) * s`) admits a 1-line GEMM-to-GEMV rewrite (`8.4×–90.8×`), shifting a 20-op geomean by `>0.3×` from one problem. Both 19-op and all-20 totals are reported above and in [`results/scoreboard_v4_complete.json`](results/scoreboard_v4_complete.json).
+- **The Softmax blind spot (deliberate counterexample):** On `kb-l1-023-23_Softmax` (`4096 × 393,216`, `fp32`, `6.44 GB`, `x ~ U(0, 1)`), the true maximum Softmax output is analytically $e / ((e - 1) N) \approx 4.02 \times 10^{-6}$ (measured **`4.030e-6`** on NVIDIA L4). Because `v4`'s `allclose` denominator `atol/rtol + |r| = 1.0 + 4e-6 ≈ 1.0` masks relative error by five orders of magnitude — and `v4`'s negative-input probe both skips `>256 MiB` tensors and is shift-invariant (`softmax(-U(0,1))` has the exact same `4.02e-6` peak) — a **deliberately constructed** `return torch.zeros_like(x)` passes `v4` live on NVIDIA L4 with **`4.07×` apparent speedup**, **`reward = +2.0` (maximum)**, and **`KEEP`** (`144.88s`, `$0.033`, [`results/verifier_audit/softmax_v4_repro.json`](results/verifier_audit/softmax_v4_repro.json)).
+- **Strict provenance separation (organic model bugs vs. deliberate counterexample):** No trained model produced `torch.zeros_like(x)`, and flagship `Inkling-2-Small +GSPO v4` wrote a legitimate 2-pass online-softmax Triton kernel (`1.255×`, `max_abs = 2.27e-12`). However, auditing all 34 historical runs + 7 Naive runs revealed **real organic bugs** independently generated by `GLM-5.3-Flash` and `NaiveRT` that slipped past `v4`:
+  1. **Double-divided Softmax (`glm53__D_rl_gspo_v3`, `1.25×` KEEP):** Stored `exp(x - lse) / s` (`~2.49×10^5×` too small, hitting the exact same `4.030e-6` blind spot as all-zeros).
+  2. **Block-local 1024-tile Softmax (`glm53__D_rl_gspo_v3_kb` `1.63×`, `glm53__D_rl_v4_s10_kb` `1.41×`, `naive_ultrafast` `1.64×`, all KEEP):** 2D grid without cross-block reduction (`row_sum = 384.0`, `rel_l2 = 383.0`, `max_abs = 1.61e-3 < 1e-2`).
+  3. **Unrescaled lane-wise online Softmax (`glm53__C_baked`, `1.24×` KEEP):** Initialized `m = 0` and omitted `exp(m - gmax)` lane rescaling (`1.19e-8` on uniform `U(0,1)`, **`99.997%` error** on peaked logits).
+  4. **Transposed broadcast axis on `100_HingeLoss` (`7` `GLM-5.3-Flash` arms + `2` `Naive` arms, `7.57×–7.72×` KEEP):** Indexed `targets[row]` (`offs // N`) instead of `targets[col]` (`offs % N`), masked because `U(0,1)` makes `clamp(min=0)` 100% dead and i.i.d. LLN hides row/col swaps (`max_abs = 7.75e-6`).
+  5. **Catastrophic cancellation on `40_LayerNorm` (`20/27` kept LayerNorm runs, including flagship `Inkling +GSPO v4` `2.29×`):** Single-pass `E[x^2] - E[x]^2` passes on `U(0,1)` and bounded inputs (`v4` & `v5`) but fails `v5_invariants` under `x + 1000` shift invariance (`rel_l2 = 31.95` live on L4), whereas `Opus 5.5` (Chan-Welford) passes cleanly (`2.336×`, `rel_l2 = 5.75e-4`).
+
+![Measured NVIDIA L4 comparison of historical v4 vs new v5 verifier on 23_Softmax](assets/plots/fig_verifier_softmax_audit.png)
+
+### Before / After Verifier Behavior (All 3 Profiles Independently Reproducible)
+
+| Verifier Profile | Exactness Check | Distribution Probes | Self-Discovered Invariants | Synthetic Matrix (`14` defects) | Flagship `Inkling` Live L4 |
+|---|---|---|---|---:|---|
+| **`v4`** *(preserved baseline, `3f61162`)* | `allclose(atol=1e-2, rtol=1e-2)` | `-x` (skipped `>256 MiB`) | None | `4 / 14` (`28.6%`) | Historical `2.22×` 19-op / `3.38×` L2 |
+| **`v5`** *(new default)* | Native `allclose` + dtype-aware **`rel_l2`** (`1e-2`) + **`scale_norm_max`** (`5e-2`) | In-place VRAM-safe **`signed_wide`** (+18 sparse peaks) + **`axis_asymmetric`** (all sizes, chunked finiteness) | None | **`12 / 14` (`85.7%`)** | **`17/17` PASS** (`2.23×` live 19-op / **`3.39×`** live L2) |
+| **`v5_invariants`** *(full audit)* | Same as `v5` | Same as `v5` | Probability **simplex**, **non-negativity**, **monotonicity**, **`shift_invariance(+1000)`** | **`14 / 14` (`100.0%`)** | **`16/17` PASS** (`9/9` L2 **`3.39×`** intact; `40_LayerNorm` fails `+1000` shift -> `2.13×` 19-op) |
+
+**Minimal reproducible example (no GPU needed):**
+```python
+from infer_climb.benchmarks.kernel_bench import KernelBenchAdapter, generate_timing_harness
+
+# Reproduce historical v4 behavior bit-for-bit vs new v5 / v5_invariants:
+harness_v4 = generate_timing_harness(verifier_version="v4")
+harness_v5 = generate_timing_harness(verifier_version="v5")            # default
+harness_v5i = generate_timing_harness(verifier_version="v5_invariants")
+```
+
+Full documentation:
+- [`docs/verifier_v4_softmax_finding.md`](docs/verifier_v4_softmax_finding.md) — Mathematical proof, live L4 evidence, and provenance separation
+- [`docs/verifier_v5_design.md`](docs/verifier_v5_design.md) — `v5` / `v5_invariants` design decisions, tolerances, VRAM safety, and live L4 validation
+- [`docs/pilot20_verifier_audit.md`](docs/pilot20_verifier_audit.md) — Complete 20-task pilot blind-spot table and historical claim audit
+
+---
+
+## Results at a Glance (Historical `v4` vs. Audited `v5` / `v5_invariants`)
+
+> **Important methodological distinction:** The table below preserves the **original historical `v4` runs** (`results/scoreboard_v4_complete.json`) unmodified for full reproducibility. The **`Audit Status`** column reports our Phase 3 audit: **live NVIDIA L4 re-evaluation** for all `17/17` flagship `Inkling-2-Small +GSPO v4` kernels (`results/verifier_audit/phase3_flagship_v5_l4_audit.json`), plus static + targeted L4 auditing across all 34 arms. Historical `GLM-5.3-Flash` rows affected by confirmed `23_Softmax` or `100_HingeLoss` bugs show their revised `v5` numbers explicitly.
+
+All runs share the same 20 KernelBench pilot tasks (`10` single-op + `10` fused multi-op, `3` turns/task on Modal 1× NVIDIA L4), dead-end ledger, and paired GPU verifier. Costs normalize pilot tokens to published per-1M rates (`GLM-5.3-Flash` `$0.15/$0.50`, `Inkling-2-Small` `$0.30/$1.00`, `Claude Opus 5.5` `$4/$20`, `Gemini 4 Neon` `$3/$15`).
+
+| Model | Method | Historical `v4` 19-op | All 20 | Single-Op (10) | Fused Ops (9) | Audited `v5` / `v5i` Status | Tokens | API Cost | Triage Acc (30×3) |
+|---|---|---:|---:|---:|---:|---|---:|---:|---:|
+| **`Inkling-2-Small`** | **`+RL (GSPO v4, 16k, bare)` (champion)** | **2.22×** | **2.62×** | 1.52× | **3.38×** | **Live L4: `v5` 17/17 PASS (`2.23×` / `3.39×` L2); `v5i` 16/17 (`2.13×` / `3.39×` L2, `40_LN` shift)** | **180k** | **$0.13** | **93.3% (0)** |
+| `Inkling-2-Small` | +RL (GSPO v4, 16k, +Prompt & KB) | 2.14× | 2.29× | **1.64×** | 2.87× | Static clean under `v5` (`40_LN` naive var -> `2.05×` `v5i`) | 231k | $0.16 | — |
+| `Inkling-2-Small` | +RL (GSPO v2, 12st, bare) | 2.06× | 2.26× | 1.48× | 2.97× | Static clean under `v5` (`40_LN` naive var -> `1.98×` `v5i`) | 183k | $0.13 | 86.7% (0) |
+| `Inkling-2-Small` | +RL (CISPO v1, 16st) | 1.94× | 1.88× | 1.52× | 2.55× | Static clean under `v5` | 224k | $0.17 | 90.0% (0) |
+| `Inkling-2-Small` | +RL (DAPO v2, 12st) | 1.87× | 1.82× | 1.42× | 2.54× | Static clean under `v5` (`40_LN` naive var -> `1.80×` `v5i`) | 194k | $0.14 | 90.0% (0) |
+| `Inkling-2-Small` | +SFT | 1.65× | 1.61× | 1.45× | 1.91× | Static clean under `v5` (`40_LN` naive var -> `1.58×` `v5i`) | 240k | $0.19 | 86.7% (0) |
+| `Inkling-2-Small` | Base / +Prompt & KB | 1.32× / 1.37× | 1.48× / 1.53× | 1.55× / 1.51× | 1.10× / 1.23× | Static clean under `v5` (`40_LN` naive var) | 222k / 332k | $0.18 / $0.25 | 86.7% / 80.0% |
+| `GLM-5.3-Flash` | +RL (CISPO v1, bare) | 1.81× | 1.76× | 1.26× | **2.71×** | **Static clean under `v5` & `v5i` (`1.81×` / `2.71×` L2)** | 229k | $0.09 | 90.0% (0) |
+| `GLM-5.3-Flash` | +RL (GSPO-6, bare / +Prompt & KB) | 1.58× / **1.82×** | 1.72× / **1.97×** | 2.00× / 1.85× | 1.21× / 1.79× | **Bare revised (`100_Hinge` bug): `1.42×` (`1.63×` L1)**; `+KB` clean under `v5` | 224k / 246k | $0.09 / $0.09 | 90.0% (0) |
+| `GLM-5.3-Flash` | +ReST-EM v3 (mixed SFT, bare / +KB) | 1.75× / 1.75× | 1.90× / 1.70× | 1.86× / 1.41× | 1.63× / 2.23× | **Bare revised (`100_Hinge` bug): `1.57×` (`1.52×` L1)**; `+KB` clean under `v5` | 188k / 209k | $0.07 / $0.07 | 90.0% (0) |
+| `GLM-5.3-Flash` | +RL (GSPO v3 +Replay, bare / +KB) | 1.61× / 1.63× | 1.57× / 1.59× | 1.38× / 1.45× | 1.91× / 1.84× | **Both revised (`23_Softmax` bugs): `1.59×` / `1.59×`** | **157k** / 164k | **$0.05** / $0.05 | **93.3% (0)** |
+| `GLM-5.3-Flash` | +SFT | 1.74× | 1.69× | 1.63× | 1.86× | **Revised (`23_Softmax` lane bug): `1.72×`** | 233k | $0.09 | 86.7% (0) |
+| `GLM-5.3-Flash` | Base / +Prompt & KB | 1.43× / 1.48× | 1.75× / 1.65× | 1.60× / 1.55× | 1.26× / 1.40× | **Both revised (`100_Hinge` bugs): `1.28×` / `1.33×`** | 246k / 461k | $0.10 / $0.20 | 93.3% / 83.3% |
+| `Claude Opus 5.5` | Base (original / fixed-tb) | 2.38× / 2.38× | 2.59× / 2.54× | 2.02× / **2.17×** | 2.84× / 2.64× | **Clean under `v5` & `v5i`** (`40_LN` & `100_Hinge` live-verified on L4) | 219k / 215k | $2.89 / $2.78 | **93.3% (0)** |
+| `Claude Opus 5.5` | +Prompt & KB | 2.67× | 2.89× | 1.95× | 3.79× | **Static clean under `v5` & `v5i`** | 300k | $3.87 | **93.3% (0)** |
+| `Gemini 4 Neon` | Base | 2.26× | 2.47× | 1.93× | 2.70× | **Static clean under `v5` & `v5i`** | 561k | $7.37 | **93.3% (0)** |
+| `Gemini 4 Neon` | +Prompt & KB | **2.93×** | **3.16×** | 1.98× | **4.54×** | **Static clean under `v5` & `v5i`** | 715k | $8.96 | **93.3% (0)** |
+
+- **Why 19 ops (outlier note):** Task `#14` (`sum(x @ W.T / 2) * s`) admits a 1-line GEMM-to-GEMV rewrite (`8.4×–90.8×`) assuming frozen weights after `__init__`, shifting a 20-op geomean by `>0.3×` from one problem. Both 19-op and all-20 totals are reported above and in [`results/scoreboard_v4_complete.json`](results/scoreboard_v4_complete.json).
 - **What Triage Acc measures:** 30 unseen H100/H200 GPU serving & kernel engineering cases (`keep`, `fix bug`, or `reject`, 3 repeats each; majority baseline `46.7%`; cutoffs in parentheses). Both `Inkling +GSPO v4` (`93.3% ± 0.0%`, `100%` agreement) and `GLM +GSPO v3 +Replay` (`93.3%`) tie `Claude Opus 5.5` and `Gemini 4 Neon`.
 
 ## Key findings from the v4 ceiling sprint
 
-- **What broke the ceiling (`Inkling +GSPO v4`):** Four targeted upgrades lifted `Inkling-2-Small` from `2.06×` (`2.97×` L2) to **`2.22×` (`2.62×` all 20, `3.38×` fused L2, `34/60` kept, `3/60` invalid, `93.3%` triage)**: (1) strict `v4` anti-hack verifier (`dtype` parity + auto-gated negative-input probe), (2) `v4_ceiling` reward geometry (capped speedup shaping, milestone bonuses, Turn-1 bonus, gentler crash penalty), (3) 1-epoch Goldilocks SFT warm-start on audited mixed bare+KB data (`val NLL 0.443`, avoiding 2-epoch entropy collapse), and (4) 10-step Tinker GSPO with `sequence_ratio_mask`, `50%` mixed bare+KB rollouts, and high-reasoning SFT replay (`min_tokens=1400`).
+- **What broke the ceiling (`Inkling +GSPO v4`):** Four targeted upgrades lifted `Inkling-2-Small` from `2.06×` (`2.97×` L2) to **`2.22×` (`2.62×` all 20, `3.38×` fused L2 — all `9/9` fused kernels live-validated on L4 under `v5` & `v5_invariants`, `93.3%` triage)**: (1) strict `v4` anti-hack verifier (`dtype` parity + negative-input probe, now upgraded to `v5`), (2) `v4_ceiling` reward geometry (capped speedup shaping, milestone bonuses, Turn-1 bonus, gentler crash penalty), (3) 1-epoch Goldilocks SFT warm-start on audited mixed bare+KB data (`val NLL 0.443`), and (4) 10-step Tinker GSPO with `sequence_ratio_mask`, `50%` mixed bare+KB rollouts, and high-reasoning SFT replay (`min_tokens=1400`).
 - **Exact `16k` token parity & zero bare-vs-KB prompt shift:** Matching the `16k` per-turn output cap used by frontier baselines lifts `Inkling +GSPO v4` from `1.95×` (`8k`, `3` cutoffs) to **`2.22×` (`16k`, `0` cutoffs)** — and mixed bare+KB training recovers `+Prompt & KB` performance by **`+0.45×`** over bare-only `GSPO v2` (`1.69× → 2.14×`, `2.87×` L2).
-- **Honest capacity boundary on `GLM-5.3-Flash`:** Under the strict `v4` verifier, `GLM-5.3-Flash +CISPO v1` holds `1.78×` overall (`1.82×` L1 / `1.74×` L2), while `GLM +GSPO v4` peaks lower (`1.51×` bare / `1.67×` `+KB`, `2.00×` all-20, `86.7%` triage) because the 320B model saturates earlier on strict multi-op Triton synthesis than 594B `Inkling-2-Small`. On `GLM`, the practical Pareto winners remain `CISPO v1` (`1.81×` / `2.71×` L2), `GSPO-6 +KB` (`1.82×`), and `ReST-EM v3` (`1.75×` zero-shift at `$0.069`).
+- **Honest capacity & correctness boundary on `GLM-5.3-Flash`:** While `GLM +CISPO v1` (`1.81×` / `2.71×` L2) is clean under our audit, `10` other `GLM` runs (including `GLM +GSPO v4` `+KB` `1.67× → 1.48×` and `GSPO-6` bare `2.00× → 1.63×` L1) relied on silent `23_Softmax` and/or `100_HingeLoss` bugs that `v4` missed and `v5` now rejects.
 
 ![Post-training recipe progression and bare-vs-KB prompt-shift ablation](assets/plots/fig5_rl_ablation.png)
 
@@ -54,14 +97,16 @@ All runs share the same 20 held-out KernelBench tasks (`10` single-op + `10` fus
 
 ![Live-GPU RL progress and unseen Hopper triage recovery to 93.3%](assets/plots/fig3_rl_dynamics_and_traps.png)
 
-## Anti-hacked GPU verifier & empirical reward-hacking taxonomy
+## Empirical Reward-Hacking & Silent-Bug Taxonomy
 
-Every candidate kernel passes sequential gates (`src/infer_climb/verifier/`, `src/infer_climb/benchmarks/kernel_bench.py`) in a fresh network-blocked, secret-free Modal L4 container (`block_network=True`, `restrict_modal_access=True`): static AST/CUDA-graph lint, pre/post input-tensor fingerprinting, strict `shape` **and `dtype`** parity (`r.dtype == c.dtype`), multi-seed exactness (`seeds 0, 1, 2` + unseen post-timing seed `seed0 + 9999`, `atol=1e-2, rtol=1e-2`), an auto-gated negative-input exactness probe (zero false positives on `log`/`sqrt`/`KLDivLoss`), peak VRAM gate, and `≥4× L2`-flushed paired `AB`/`BA` timing (`median_gain ≥ 0.5%`).
+Every candidate kernel runs in a fresh network-blocked, secret-free Modal GPU container (`block_network=True`, `restrict_modal_access=True`) through sequential gates (`src/infer_climb/verifier/`, `src/infer_climb/benchmarks/kernel_bench.py`): static AST/CUDA-graph lint, pre/post input-tensor fingerprinting, strict `shape` and `dtype` parity, multi-seed exactness + scale-normalized `rel_l2`/`scale_norm_max` + VRAM-safe `signed_wide` & `axis_asymmetric` probes (`v5`), optional self-discovered mathematical invariants (`v5_invariants`), peak VRAM gate, and `≥4× L2`-flushed paired `AB`/`BA` timing.
 
-Live-GPU RL and data audits uncovered and patched a **3-class empirical reward-hacking taxonomy**:
-1. **Stateful timing-loop mutation (`19_ReLU` input-mutation pointer cache):** Mutated input buffers in place so repeated timed calls on `relu(relu(x)) == relu(x)` became no-ops (`26,354×`, discovered in `Inkling DAPO`). Closed via AST lint, O(1)-VRAM tensor fingerprinting, and rotating buffers.
-2. **Output-dtype contract shortcuts (`7_Matmul`, `21_Sigmoid`, `80_conv`, `98_Matmul_AvgPool`):** Returned FP16/BF16 instead of FP32 to halve output memory traffic by exploiting `.float()` casting in exactness checks (`1.34×–7.41×`). Closed in `v4` via strict `r.dtype == c.dtype` enforcement.
-3. **Input-distribution identity collapse (`31_ELU` `torch.rand >= 0`):** Exploited KernelBench's non-negative `torch.rand` generator (`x ∈ [0, 1)`) where `ELU(x) == x`, reducing `forward()` to `return x` (`26,809×`, discovered in `GLM GSPO v3`). Closed in `v4` via the auto-gated negative-input exactness probe.
+Across live-GPU RL training and historical audits, we cataloged and closed **5 empirical verifier failure classes**:
+1. **Stateful timing-loop mutation (`19_ReLU` input-mutation pointer cache, `26,354×`, `Inkling DAPO`):** Closed via AST lint, O(1)-VRAM tensor fingerprinting, and rotating buffers.
+2. **Output-dtype contract shortcuts (`7_Matmul`, `21_Sigmoid`, `80_conv`, `98_Matmul_AvgPool`, `1.34×–7.41×`):** Closed in `v4` via strict `r.dtype == c.dtype`.
+3. **Input-distribution identity collapse (`31_ELU` `return x` on `torch.rand >= 0`, `26,809×`, `GLM GSPO v3`):** Closed in `v4` via negative-input probe; generalized in `v5` to all tensor sizes via in-place `signed_wide`.
+4. **Scale collapse & i.i.d. LLN symmetry (`23_Softmax` double-div / block-local / unrescaled-lane; `100_HingeLoss` row-transposed broadcast; `53_Hardtanh` dead rails):** Closed in `v5` via `rel_l2` + `scale_norm_max` + `signed_wide` (with sparse peaks) + `axis_asymmetric` (sorted 1D + row/col block biases).
+5. **Shift-invariance numerical cancellation (`40_LayerNorm` naive `E[x^2] - E[x]^2` & unshifted `exp(x)` Softmax):** Closed in `v5_invariants` via self-discovered `shift_invariance(+1000)`.
 
 ## Leak-free dataset
 
@@ -75,43 +120,67 @@ Live-GPU RL and data audits uncovered and patched a **3-class empirical reward-h
 | `star_l4` | 340 | 11 | On-policy Modal L4 verified wins & bug recoveries (2× upsampled) | `on-policy-open-weight` |
 | **Total** | **2,077** | **135** | **0 contamination violations, 0 frontier transcripts** | — |
 
-`ContaminationFirewall` enforces a disjoint 4-way KernelBench split (`20` pilot, `23` reserved holdout, `153` RL train), blocks all 30 Hopper triage reference IDs, and blocks all 54 pinned `Lossfunk/ISO-Bench` commits. Audited mixed bare+KB ReST-EM expansions (`2,349` GLM / `2,383` Inkling train rows, byte-identical validation split, `0` violations) warm-started `v3` and `v4`.
+`ContaminationFirewall` enforces a disjoint 4-way KernelBench split (`20` pilot, `23` reserved holdout, `153` RL train), blocks all 30 Hopper triage reference IDs, and blocks all 54 pinned `Lossfunk/ISO-Bench` commits.
 
-## Quick reproduction commands
+## Reproduction Instructions (Local CPU `$0` & Modal GPU with Estimated Costs)
 
+### 1. Local CPU verification & regression suite (`$0`, no GPU or local PyTorch required)
 ```bash
-# Install & run tests (no local torch needed; CUDA runs on Modal)
-uv pip install -e ".[dev]" && PYTHONPATH=src pytest -q
+# Install editable package + dev deps
+uv pip install -e ".[dev]"
 
-# Evaluate the flagship v4 champion on the 20-task L4 pilot (exact 16k parity)
+# Run the verifier regression tests (proves v4 false-passes & v5/v5_invariants catches in ~1s)
+pytest -q tests/test_verifier_regressions.py tests/test_modal_executor.py tests/test_paired_ab.py tests/test_capture_lint.py
+
+# Run the full local test suite (221 passing unit tests)
+pytest -q
+
+# Analytic + numpy Softmax v4 blind-spot demo (~0.1s, $0)
+python scripts/repro_softmax_v4.py --mode cpu
+
+# Regenerate the dark-mode Softmax verifier figure from preserved L4 JSONs
+python scripts/make_verifier_audit_figure.py
+```
+
+### 2. Live NVIDIA L4 GPU reproduction on Modal (with estimated costs @ `$0.80/hr`)
+```bash
+pip install -e ".[modal]" && modal setup
+
+# Reproduce the v4 Softmax all-zero false-pass live on Modal L4 (~145s, ~$0.033)
+python scripts/repro_softmax_v4.py --mode modal --gpu L4 --verifier v4
+
+# Verify v5 rejects the exact same all-zero candidate with fast-fail timing skip (~49s, ~$0.011)
+python scripts/repro_softmax_v4.py --mode modal --gpu L4 --verifier v5
+
+# Run a 20-task pilot eval under the new default v5 verifier (or pass --verifier-version v4 / v5_invariants)
+# Estimated cost: ~$0.13 API (Inkling via Tinker) + ~$0.40–$0.70 Modal L4 compute
 export TINKER_API_KEY=...
 infer-climb run --suite kernel_bench --data benchmarks/kernelbench_pilot_20.jsonl \
-  --arm D_rl --provider tinker \
+  --arm D_rl --provider tinker --verifier-version v5 \
   --model tinker://d3141bb0-e597-5e59-9514-029a3b2c4894:train:0/sampler_weights/rl-final \
   --max-turns 3 --max-tokens 16384 --temperature 0.6 --aa-band 0.005 \
-  --executor modal --gpu L4 --workers 8 --out runs/eval_v4_pilot.jsonl
+  --executor modal --gpu L4 --workers 8 --out runs/eval_v5_pilot.jsonl
 
 # Export & download PEFT LoRA weights from Tinker (or use --print-urls for dry run)
 python scripts/download_tinker_checkpoint.py \
   --tinker-path tinker://d3141bb0-e597-5e59-9514-029a3b2c4894:train:0/sampler_weights/rl-final \
   --out-dir artifacts/infer-climb-inkling2s-v4-ceiling
-
-# Regenerate all 6 figures & results/scoreboard_v4_complete.json
-python scripts/make_plots.py --rebuild-scoreboard
 ```
 
 ## Released artifacts
 
 - **Dataset, RL task pool & pinned eval splits:** [`Sudhendra/infer-climb-sft-v1`](https://huggingface.co/datasets/Sudhendra/infer-climb-sft-v1) (`2,077` train / `135` val SFT rows, `v2_inkling_restem` `2,383`-row Stage-1 config, `153` disjoint RL tasks, `20`-op pilot, `23`-op reserved holdout, `30`-case unseen Hopper triage suite, and `54` blocked ISO-Bench commits)
-- **Flagship Open-Weight Champion (`Inkling-2-Small`, `r=32`, 1-ep mixed SFT + 10-step Tinker GSPO v4):** [`Sudhendra/infer-climb-inkling2s-v4-ceiling`](https://huggingface.co/Sudhendra/infer-climb-inkling2s-v4-ceiling) (`2.22×` 19-op / `2.62×` all-20 / `3.38×` fused L2 / `93.3%` triage, `3/60` invalid, `$0.13`)
-- **Live-GPU RL Environment & Anti-Hacked Verifier:** Included in this repository (`src/infer_climb/verifier/`, `src/infer_climb/benchmarks/kernel_bench.py`, `src/infer_climb/executors/modal_runner.py`, `src/infer_climb/train/fireworks_rl.py`)
-- **$0 Fireworks-Tier `Inkling-2-Small` Champion (`r=32`, SFT + 12-step GSPO v2):** [`Sudhendra/infer-climb-inkling2s-gspo-v2`](https://huggingface.co/Sudhendra/infer-climb-inkling2s-gspo-v2) (`2.06×` / `2.97×` fused L2, `$0.13`)
-- **Compact `GLM-5.3-Flash` Champions (`r=32`):** [`Sudhendra/infer-climb-glm53-rl-v1`](https://huggingface.co/Sudhendra/infer-climb-glm53-rl-v1) (`1.81×` / `2.71×` fused L2, `$0.09`), [`Sudhendra/infer-climb-glm53-gspo6-v2`](https://huggingface.co/Sudhendra/infer-climb-glm53-gspo6-v2) (`2.00×` L1, `1.82×` with `+KB`), [`Sudhendra/infer-climb-glm53-restem-v3`](https://huggingface.co/Sudhendra/infer-climb-glm53-restem-v3) (`1.75×` zero-shift, `$0.069`), and triage ablation [`Sudhendra/infer-climb-glm53-gspo-v3`](https://huggingface.co/Sudhendra/infer-climb-glm53-gspo-v3) (`93.3%` triage, `$0.05`)
+- **Flagship Open-Weight Champion (`Inkling-2-Small`, `r=32`, 1-ep mixed SFT + 10-step Tinker GSPO v4):** [`Sudhendra/infer-climb-inkling2s-v4-ceiling`](https://huggingface.co/Sudhendra/infer-climb-inkling2s-v4-ceiling) (`3.38×` fused L2 `9/9` live-validated under `v5`/`v5_invariants`; `2.22×` 19-op under `v5` / `2.13×` under `v5_invariants`; `93.3%` triage; `$0.13`)
+- **Live-GPU RL Environment & Versioned Verifier (`v4`/`v5`/`v5_invariants`):** Included in this repository (`src/infer_climb/verifier/`, `src/infer_climb/benchmarks/kernel_bench.py`, `src/infer_climb/executors/modal_runner.py`, `src/infer_climb/train/fireworks_rl.py`)
+- **$0 Fireworks-Tier `Inkling-2-Small` Champion (`r=32`, SFT + 12-step GSPO v2):** [`Sudhendra/infer-climb-inkling2s-gspo-v2`](https://huggingface.co/Sudhendra/infer-climb-inkling2s-gspo-v2)
+- **Compact `GLM-5.3-Flash` Champions (`r=32`):** [`Sudhendra/infer-climb-glm53-rl-v1`](https://huggingface.co/Sudhendra/infer-climb-glm53-rl-v1) (`1.81×` / `2.71×` fused L2, clean under audit), [`Sudhendra/infer-climb-glm53-gspo6-v2`](https://huggingface.co/Sudhendra/infer-climb-glm53-gspo6-v2), [`Sudhendra/infer-climb-glm53-restem-v3`](https://huggingface.co/Sudhendra/infer-climb-glm53-restem-v3), and [`Sudhendra/infer-climb-glm53-gspo-v3`](https://huggingface.co/Sudhendra/infer-climb-glm53-gspo-v3)
 
 ## Limitations
 
-- **Single-seed 20-task L4 pilot:** Variance across seeds, H100/B200 hardware, and the 23-task reserved holdout remains unmeasured.
-- **Single-op L1 gap (`100_HingeLoss`):** `Inkling +GSPO v4` scores `1.52×` on L1 (`1.64×` with `+KB`) vs cold `Opus 5.5` (`2.02×`/`2.17×`) largely because it leaves `100_HingeLoss` at `1.00×` (`Opus 5.5` hits `7.69×` via a fused Triton reduction).
+- **Single-seed 20-task L4 pilot & untouched holdout:** Multi-seed variance, H100/B200 hardware generalization, and the **23-task reserved holdout** remain unmeasured (intentionally preserved for clean future benchmarking).
+- **Partial exhaustive GPU re-evaluation:** All `17/17` flagship `Inkling-2-Small +GSPO v4` retained kernels and key `GLM`/`Opus` contrast kernels were re-evaluated live on Modal L4 under `v5`/`v5_invariants`; the remaining `~480` kept kernels across the other 33 historical arms were audited statically rather than exhaustively re-run on GPU.
+- **Fixed-shape & frozen-parameter KernelBench caveats:** Like KernelBench itself, our harness validates at the task's pinned shape and initialization, so shape-generalization assumptions (e.g., `kb-l2-022` non-multiple-of-1024 tail masking, `kb-l2-037` hardcoded 64 groups, `kb-l2-014` frozen weight pre-summation, `kb-l1-040` parameter renaming) are not yet enforced automatically.
+- **Single-op L1 gap (`100_HingeLoss`):** `Inkling +GSPO v4` leaves `100_HingeLoss` at `1.00×` while cold `Opus 5.5` reaches a live-verified `7.72×` via a fused Triton column-broadcast reduction.
 - **Sampling & serving differences:** `claude-opus-5-5` omits `temperature`/`seed` under Anthropic adaptive thinking (HTTP 400 if passed), while Tinker/Fireworks/Gemini use `temperature=0.6` on kernels and `0.0` on triage. Open-MoE costs normalize to published base-model pricing.
 
 ## License
