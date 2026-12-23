@@ -1,0 +1,248 @@
+{
+  "schema_version": "phase3_flagship_v5_l4_audit_v1",
+  "hardware": "1x NVIDIA L4 (Modal)",
+  "modal_apps": [
+    "ap-OXMGbPPrGmo1TDeu2iyVY8",
+    "ap-WS4YJF499ad6kNOWYuwQUa"
+  ],
+  "holdout_23_untouched": true,
+  "sum_gpu_s": 1134.44,
+  "est_gpu_cost_usd": 0.2521,
+  "flagship_arm_id": "inkling2s__D_rl_v4_s10_16k",
+  "flagship_kept_count": 17,
+  "flagship_v5_passed_count": 17,
+  "flagship_v5_invariants_passed_count": 16,
+  "flagship_fused_l2_v5i_passed_count": 9,
+  "geomeans": {
+    "historical_v4": {
+      "gm_no14": 2.2232,
+      "gm_all": 2.6215,
+      "l1_gm": 1.525,
+      "l2_gm_no14": 3.3797
+    },
+    "v5_validated_historical_timings": {
+      "gm_no14": 2.2232,
+      "gm_all": 2.6215,
+      "l1_gm": 1.525,
+      "l2_gm_no14": 3.3797
+    },
+    "v5_validated_live_l4_timings": {
+      "gm_no14": 2.2279,
+      "gm_all": 2.6317,
+      "l1_gm": 1.5288,
+      "l2_gm_no14": 3.3852
+    },
+    "v5_invariants_historical_timings": {
+      "gm_no14": 2.1285,
+      "gm_all": 2.5153,
+      "l1_gm": 1.4039,
+      "l2_gm_no14": 3.3797
+    },
+    "v5_invariants_live_l4_timings": {
+      "gm_no14": 2.133,
+      "gm_all": 2.5251,
+      "l1_gm": 1.4075,
+      "l2_gm_no14": 3.3852
+    }
+  },
+  "inkling_flagship_kernels": [
+    {
+      "task_id": "kb-l1-003-3_Batched_matrix_multiplication",
+      "orig_v4": 3.2631,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 3.333,
+      "rel_l2": 0.000301,
+      "scale_norm_max": 0.000324,
+      "wall_s": 45.89
+    },
+    {
+      "task_id": "kb-l1-010-10_3D_tensor_matrix_multiplication",
+      "orig_v4": 2.5435,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 2.532,
+      "rel_l2": 0.000301,
+      "scale_norm_max": 0.00028,
+      "wall_s": 13.36
+    },
+    {
+      "task_id": "kb-l1-023-23_Softmax",
+      "orig_v4": 1.255,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 1.253,
+      "rel_l2": 8.03e-07,
+      "scale_norm_max": 2.27e-06,
+      "wall_s": 183.2
+    },
+    {
+      "task_id": "kb-l1-025-25_Swish",
+      "orig_v4": 2.5155,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 2.516,
+      "rel_l2": 5.27e-08,
+      "scale_norm_max": 2.61e-07,
+      "wall_s": 176.32
+    },
+    {
+      "task_id": "kb-l1-026-26_GELU_",
+      "orig_v4": 1.0081,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 1.006,
+      "rel_l2": 2.62e-08,
+      "scale_norm_max": 8.67e-08,
+      "wall_s": 184.41
+    },
+    {
+      "task_id": "kb-l1-040-40_LayerNorm",
+      "orig_v4": 2.2865,
+      "v5_pass": true,
+      "v5i_pass": false,
+      "new_l4_spd": null,
+      "rel_l2": 31.95,
+      "scale_norm_max": 90.25,
+      "wall_s": 16.64,
+      "v5i_failure": "shift_invariance(+1000): rel_l2=31.95 (limit 0.01), scale_norm_max=90.25 (limit 0.05)"
+    },
+    {
+      "task_id": "kb-l1-089-89_cumsum",
+      "orig_v4": 1.1261,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 1.14,
+      "rel_l2": 1.15e-06,
+      "scale_norm_max": 4.95e-06,
+      "wall_s": 120.83
+    },
+    {
+      "task_id": "kb-l2-012-12_Gemm_Multiply_LeakyReLU",
+      "orig_v4": 4.7706,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 4.904,
+      "rel_l2": 0.000427,
+      "scale_norm_max": 0.00065,
+      "wall_s": 23.64
+    },
+    {
+      "task_id": "kb-l2-014-14_Gemm_Divide_Sum_Scaling",
+      "orig_v4": 60.0609,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 62.348,
+      "rel_l2": 5.26e-06,
+      "scale_norm_max": 7.68e-06,
+      "wall_s": 22.23
+    },
+    {
+      "task_id": "kb-l2-022-22_Matmul_Scale_ResidualAdd_Clamp_LogSumExp_Mish",
+      "orig_v4": 5.3085,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 5.227,
+      "rel_l2": 1.7e-05,
+      "scale_norm_max": 5.46e-05,
+      "wall_s": 24.9
+    },
+    {
+      "task_id": "kb-l2-028-28_BMM_InstanceNorm_Sum_ResidualAdd_Multiply",
+      "orig_v4": 2.2551,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 2.287,
+      "rel_l2": 0.000323,
+      "scale_norm_max": 0.000499,
+      "wall_s": 30.73
+    },
+    {
+      "task_id": "kb-l2-037-37_Matmul_Swish_Sum_GroupNorm",
+      "orig_v4": 3.7696,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 3.814,
+      "rel_l2": 0.000252,
+      "scale_norm_max": 0.000383,
+      "wall_s": 18.19
+    },
+    {
+      "task_id": "kb-l2-040-40_Matmul_Scaling_ResidualAdd",
+      "orig_v4": 4.1162,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 3.983,
+      "rel_l2": 0.00035,
+      "scale_norm_max": 0.000524,
+      "wall_s": 24.47
+    },
+    {
+      "task_id": "kb-l2-045-45_Gemm_Sigmoid_LogSumExp",
+      "orig_v4": 4.0252,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 3.972,
+      "rel_l2": 6.62e-07,
+      "scale_norm_max": 2.45e-06,
+      "wall_s": 16.67
+    },
+    {
+      "task_id": "kb-l2-053-53_Gemm_Scaling_Hardtanh_GELU",
+      "orig_v4": 2.5061,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 2.516,
+      "rel_l2": 0.000333,
+      "scale_norm_max": 0.000958,
+      "wall_s": 32.35
+    },
+    {
+      "task_id": "kb-l2-059-59_Matmul_Swish_Scaling",
+      "orig_v4": 1.3118,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 1.342,
+      "rel_l2": 0.000305,
+      "scale_norm_max": 0.00028,
+      "wall_s": 139.5
+    },
+    {
+      "task_id": "kb-l2-063-63_Gemm_ReLU_Divide",
+      "orig_v4": 4.9057,
+      "v5_pass": true,
+      "v5i_pass": true,
+      "new_l4_spd": 4.888,
+      "rel_l2": 0.000427,
+      "scale_norm_max": 0.00065,
+      "wall_s": 23.08
+    }
+  ],
+  "opus55_layernorm_contrast": {
+    "arm_id": "opus55__A_base_fixedtb",
+    "task_id": "kb-l1-040-40_LayerNorm",
+    "algorithm": "Chan-Welford parallel two-stage variance",
+    "modal_app_id": "ap-WS4YJF499ad6kNOWYuwQUa",
+    "v5_invariants_passed": true,
+    "speedup": 2.3363,
+    "rel_l2": 0.0005746,
+    "scale_norm_max": 0.00063,
+    "probes_ran": [
+      "signed_wide",
+      "axis_asymmetric",
+      "shift_invariance(+1000)"
+    ],
+    "probes_skipped": {},
+    "exactness_timing_ms": {
+      "native_ms": 2080.11,
+      "native_gpu_ms": 554.45,
+      "probes_ms": 1215.66,
+      "probes_gpu_ms": 245.83,
+      "invariants_ms": 608.61,
+      "invariants_gpu_ms": 121.31,
+      "post_timing_ms": 588.03,
+      "total_exactness_ms": 4492.41
+    },
+    "wall_s": 23.03
+  }
+}

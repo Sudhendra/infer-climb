@@ -251,6 +251,8 @@ def check_exactness(
         kl_div=kl_div,
         agreement=agreement,
         verifier_version=verifier_version,
+        probes_ran=p_ran,
+        probes_skipped=p_skip,
         probe_failures=p_fails,
         invariant_failures=i_fails,
         exactness_timing_ms=exactness_timing_ms,

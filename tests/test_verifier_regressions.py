@@ -594,6 +594,9 @@ def test_v4_false_passes_and_v5_catches_all_four_softmax_defects(tmp_path: Path)
     assert ok_v5i.exactness.passed is True
     assert ok_v5i.exactness.rel_l2 == 0.0
     assert ok_v5i.exactness.invariant_failures == []
+    assert "signed_wide" in ok_v5i.exactness.probes_ran
+    assert "shift_invariance(+1000)" in ok_v5i.exactness.probes_ran
+    assert ok_v5i.exactness.probes_skipped == {}
     assert ok_v5i.exactness.exactness_timing_ms is not None
     assert len(raw_ok["pairs"]) == 2
 
