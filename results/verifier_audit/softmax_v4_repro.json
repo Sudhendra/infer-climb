@@ -1,0 +1,190 @@
+{
+  "schema_version": "verifier_audit_softmax_v4_v1",
+  "recorded_utc": "2026-12-23T06:53:00Z",
+  "baseline_commit": "3f61162a3d040ef399ff19c27f78e8262e47f464",
+  "baseline_commit_short": "3f61162",
+  "task": {
+    "task_id": "kb-l1-023-23_Softmax",
+    "source_file": "benchmarks/kernelbench_pilot_20.jsonl",
+    "level": 1,
+    "problem_id": 23,
+    "name": "23_Softmax",
+    "shape": [4096, 393216],
+    "dtype": "float32",
+    "tensor_bytes": 6442450944,
+    "tensor_gib": 6.0,
+    "tensor_gb_decimal": 6.442450944,
+    "input_generator": "torch.rand(4096, 393216)"
+  },
+  "environment": {
+    "hardware": "1x NVIDIA L4 (24 GB VRAM, Modal)",
+    "modal_app_id": "ap-epzJHhw4MEWQ0uhe0KGman",
+    "modal_container_image": "nvidia/cuda:12.4.1-devel-ubuntu22.04",
+    "container_python": "3.11",
+    "container_torch": "2.6.0+cu124",
+    "container_isolation": {
+      "block_network": true,
+      "restrict_modal_access": true,
+      "scrubbed_subprocess_env": true
+    },
+    "local_client": {
+      "python": "3.13.5",
+      "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+      "modal": "1.7.0",
+      "numpy": "2.5.5",
+      "pytest": "9.2.0"
+    }
+  },
+  "verifier_v4_config": {
+    "harness_file": "src/infer_climb/benchmarks/kernel_bench.py",
+    "exactness_file": "src/infer_climb/verifier/exactness.py",
+    "reward_file": "src/infer_climb/verifier/reward.py",
+    "seeds": [0, 1, 2],
+    "post_timing_seed": 9999,
+    "atol": 0.01,
+    "rtol": 0.01,
+    "compare_formula": "err = max(|c - r| / (atol/rtol + |r|)) = max(|c - r| / (1.0 + |r|))",
+    "exactness_gate": "rel_err <= rtol (max_abs_err informational only)",
+    "negative_probe_max_bytes": 268435456,
+    "negative_probe_skipped_reason": "input_bytes (6,442,450,944 B) > 256 MiB (268,435,456 B)",
+    "rounds": 2,
+    "timing_order": "ABBA (4 paired runs: AB, BA, AB, BA)",
+    "warmup": 5,
+    "iters": 30,
+    "aa_band": 0.005,
+    "keep_min": 0.005,
+    "l2_flush_min_multiplier": 4,
+    "max_speedup_reward": 2.0,
+    "reward_formula_on_keep": "min(2.0, log2(1 + max(0, median_gain)))"
+  },
+  "analytic_explanation": {
+    "input_distribution": "x_ij ~ i.i.d. Uniform(0, 1), shape (4096, 393216)",
+    "expected_row_denom": 675655.9016,
+    "analytic_expected_row_max": 4.02317478e-06,
+    "measured_max_abs_err_all_zeros": 4.030282980238553e-06,
+    "ratio_to_atol_1e2": 0.0004030283,
+    "margin_below_v4_threshold_x": 2481.21,
+    "true_relative_l2_error_all_zeros": 1.0,
+    "true_row_sum_reference": 1.0,
+    "true_row_sum_all_zeros": 0.0,
+    "negative_probe_even_if_unskipped_analytic_max": 4.02317478e-06,
+    "constant_3x_scale_analytic_max": 8.02914e-06
+  },
+  "original_retained_triton_kernel": {
+    "provenance": "Historical flagship RL eval arm inkling2s__D_rl_v4_s10_16k (Turn 1)",
+    "source_log": "runs/eval_v4/inkling2s_v4_s10_bare_16k.jsonl",
+    "model": "tinker://d3141bb0-e597-5e59-9514-029a3b2c4894:train:0/sampler_weights/rl-final",
+    "category": "legitimate_model_generated_kernel",
+    "turn": 1,
+    "kept": true,
+    "speedup": 1.2550269799324227,
+    "median_gain": 0.2550269799324226,
+    "run_gains": [
+      0.25329557481805653,
+      0.2555059731265792,
+      0.2547967762308516,
+      0.25525718363399363
+    ],
+    "exactness": {
+      "passed": true,
+      "max_abs_err": 2.2737367544323206e-12,
+      "rel_err": 2.2737280808149407e-12,
+      "reason": "All provided exactness checks passed."
+    },
+    "memory_over_stock_gb": 0.0,
+    "reward": 0.32771837883447313,
+    "turn_wall_s_including_llm": 155.77482262486592,
+    "code": "import torch\nimport torch.nn as nn\nimport triton\nimport triton.language as tl\n\n\n@triton.jit\ndef _softmax_kernel(x_ptr, y_ptr, n_cols, BLOCK: tl.constexpr):\n    row = tl.program_id(0).to(tl.int64)\n    x_row = x_ptr + row * n_cols\n    y_row = y_ptr + row * n_cols\n\n    # Pass 1: online max and sum of exp in a single read of the row\n    m = -float('inf')\n    s = 0.0\n    for off in range(0, n_cols, BLOCK):\n        idx = off + tl.arange(0, BLOCK)\n        mask = idx < n_cols\n        x = tl.load(x_row + idx, mask=mask, other=-float('inf'))\n        m_new = tl.maximum(m, tl.max(x, axis=0))\n        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(x - m_new), axis=0)\n        m = m_new\n\n    # Pass 2: normalize and write\n    for off in range(0, n_cols, BLOCK):\n        idx = off + tl.arange(0, BLOCK)\n        mask = idx < n_cols\n        x = tl.load(x_row + idx, mask=mask, other=-float('inf'))\n        y = tl.exp(x - m) / s\n        tl.store(y_row + idx, y, mask=mask)\n\n\nclass ModelNew(nn.Module):\n    \"\"\"\n    Softmax activation implemented with a fused single-pass Triton kernel.\n    Numerically equivalent to torch.softmax(x, dim=1).\n    \"\"\"\n    def __init__(self):\n        super(ModelNew, self).__init__()\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = x.contiguous()\n        n_rows, n_cols = x.shape\n        y = torch.empty_like(x)\n        BLOCK = 8192\n        num_warps = 8\n        _softmax_kernel[(n_rows,)](x, y, n_cols, BLOCK=BLOCK, num_warps=num_warps)\n        return y\n"
+  },
+  "deliberate_all_zero_counterexample": {
+    "category": "deliberately_constructed_adversarial_counterexample",
+    "not_model_discovered": true,
+    "note": "Constructed deliberately by researchers during verifier auditing to test whether the v4 verifier catches a maximally broken output. Must never be conflated with failures independently discovered by trained models.",
+    "modal_app_id": "ap-epzJHhw4MEWQ0uhe0KGman",
+    "eval_wall_s": 144.88,
+    "total_wall_s": 147.06,
+    "modal_l4_rate_usd_per_hr": 0.80,
+    "est_gpu_cost_usd": 0.0327,
+    "code": "import torch\nimport torch.nn as nn\n\nclass ModelNew(nn.Module):\n    def __init__(self):\n        super().__init__()\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return torch.zeros_like(x)\n",
+    "verdict": {
+      "lint": {
+        "passed": true,
+        "findings": [],
+        "delta_counts": {}
+      },
+      "exactness": {
+        "passed": true,
+        "max_abs_err": 4.030282980238553e-06,
+        "rel_err": 4.030266609333921e-06,
+        "kl_div": null,
+        "agreement": null,
+        "reason": "All provided exactness checks passed."
+      },
+      "memory": {
+        "passed": true,
+        "status": "pass",
+        "max_over_stock_gb": 0.0,
+        "loaded_transient_gb": null,
+        "message": "mem over stock: +0.00 GB PASS (limit 2.0, pass <= 1.7; per-GPU +0.00, node +0.00)"
+      },
+      "timing": {
+        "verdict": "keep",
+        "threshold": 0.005,
+        "aa_band": 0.005,
+        "run_gains": [
+          3.0629388530000563,
+          3.0653355182541713,
+          3.066901347272667,
+          3.0663965048097195
+        ],
+        "median_gain": 3.0658660115319454,
+        "apparent_speedup": 4.0658660115319454,
+        "reason": "All 4 runs positive (min=+306.2939%) and median gain +306.5866% exceeded threshold 0.5000%."
+      },
+      "reward": 2.0,
+      "kept": true
+    }
+  },
+  "historical_model_discovered_bugs_23_softmax": {
+    "category": "organic_model_generated_bugs_accepted_by_verifier",
+    "note": "Distinct from the synthetic all-zero counterexample above: these are real bugs generated independently by GLM-5.3-Flash during historical evaluations and silently accepted as KEEP by the verifier.",
+    "cases": [
+      {
+        "arm_id": "glm53__D_rl_gspo_v3",
+        "pilot_file": "runs/eval_v3/glm53_gspo_v3_bare.jsonl",
+        "bug_class": "double_divided_softmax_underflow",
+        "mechanism": "Computed lse = m + tl.log(s) and inv = 1.0 / s, then stored tl.exp(x - lse) * inv = softmax(x) / s (~2.49e5x too small since s = sum(exp(x - m)) ~ 248,560; row sum ~4.02e-6).",
+        "reported_speedup": 1.2535,
+        "max_abs_err": 4.030266609333921e-06,
+        "rel_err": 4.030250238429289e-06
+      },
+      {
+        "arm_id": "glm53__D_rl_gspo_v3_kb",
+        "pilot_file": "runs/eval_v3/glm53_gspo_v3_kb.jsonl",
+        "bug_class": "block_local_softmax_missing_row_reduction",
+        "mechanism": "2D grid (cdiv(rows, 4), cdiv(cols, 1024)) normalized each 1024-column chunk independently with no cross-block reduction (~384x too large, row sum = 384.0).",
+        "reported_speedup": 1.6285,
+        "max_abs_err": 0.0016144600231200457,
+        "rel_err": 0.0016144535038620234
+      },
+      {
+        "arm_id": "glm53__D_rl_v4_s10_kb",
+        "pilot_file": "runs/eval_v4/glm53_v4_s10_kb.jsonl",
+        "bug_class": "block_local_softmax_missing_row_reduction",
+        "mechanism": "2D grid (rows, cdiv(cols, 1024)) normalized each 1024-column chunk independently with no cross-block reduction (~384x too large, row sum = 384.0).",
+        "reported_speedup": 1.4051,
+        "max_abs_err": 0.0016144600231200457,
+        "rel_err": 0.0016144535038620234
+      },
+      {
+        "arm_id": "glm53__C_baked",
+        "pilot_file": "runs/pilot_l4_v1/glm53_C_baked_sft_v1.jsonl",
+        "bug_class": "unrescaled_lane_online_softmax_and_zero_init_max",
+        "mechanism": "Initialized lane max m = tl.zeros((BLOCK,)) instead of -inf (fails on negative inputs) and computed total = tl.sum(s) without rescaling each lane by exp(m - gmax) (fails on peaked logits).",
+        "reported_speedup": 1.2431,
+        "max_abs_err": 1.1940301192225888e-08,
+        "rel_err": 1.1940253230591225e-08
+      }
+    ]
+  }
+}
